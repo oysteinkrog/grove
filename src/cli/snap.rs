@@ -156,6 +156,60 @@ pub fn retained(
     keep
 }
 
+/// Spreads deletes out: `batch` at a time, a pause between batches (after
+/// waiting for quiet I/O), and at most `max_batches` batches in one run.
+/// What is left waits for the next hourly run. Without it, the first run
+/// after the hourly count went from 24 to 6 would delete 18 snaps per lane
+/// at once, and the btrfs cleaner frees them in the background where
+/// nothing can slow it down.
+pub struct Pacer<'a> {
+    batch: usize,
+    max_batches: usize,
+    pause: std::time::Duration,
+    in_batch: usize,
+    batches: usize,
+    /// Deletes refused because the run's budget was used up.
+    pub deferred: usize,
+    sleep: &'a mut dyn FnMut(std::time::Duration),
+}
+
+impl<'a> Pacer<'a> {
+    pub fn new(cfg: &SnapConfig, sleep: &'a mut dyn FnMut(std::time::Duration)) -> Self {
+        Self {
+            batch: cfg.thin_batch(),
+            max_batches: cfg.thin_max_batches().max(1),
+            pause: std::time::Duration::from_secs(cfg.thin_pause_secs()),
+            in_batch: 0,
+            batches: 0,
+            deferred: 0,
+            sleep,
+        }
+    }
+
+    /// May one more delete run now? Pauses between batches; `false` once
+    /// this run's budget is used up.
+    pub fn allow(&mut self) -> bool {
+        if self.in_batch == self.batch {
+            if self.batches + 1 >= self.max_batches {
+                self.deferred += 1;
+                return false;
+            }
+            crate::machine_lock::wait_for_quiet_io(
+                crate::machine_lock::io_pressure,
+                &mut *self.sleep,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(600),
+                |_, _| {},
+            );
+            (self.sleep)(self.pause);
+            self.batches += 1;
+            self.in_batch = 0;
+        }
+        self.in_batch += 1;
+        true
+    }
+}
+
 pub struct SnapArgs {
     pub dry_run: bool,
 }
@@ -193,22 +247,37 @@ fn run_with_grace(
     let (build, cfg) = crate::config::repo::lane_layout(work_dir).map_err(|e| anyhow!("{e}"))?;
     let ret = Retention::from(&cfg);
     let mut failures = 0;
-    // Below the floor `grove new` uses, or below the free data line, no new
-    // snaps: each pins the build output written since the last one. Pruning
-    // below still runs, which frees space.
-    let room = btrfs::check_headroom(work_dir).and_then(|()| {
-        let free = btrfs::headroom(work_dir).and_then(|h| h.free_estimated);
-        free_space_allows_snaps(free, &cfg)
-    });
-    if let Err(e) = &room {
+    // Two free-space lines. Below snap.stop_below_gib (or the metadata
+    // floor `grove new` uses), no snaps at all. Below snap.pause_below_gib,
+    // no snaps of lanes whose snap would hold build output (a build folder
+    // still plain, or no build_subvolumes configured): each pins the build
+    // output written since the last one. Lanes whose build folders are
+    // subvolumes cost only their source changes and keep their snaps down to
+    // the stop line. Pruning below still runs, which frees space.
+    let free = btrfs::headroom(work_dir).and_then(|h| h.free_estimated);
+    let any_ok = btrfs::check_headroom(work_dir)
+        .and_then(|()| free_space_ok(free, cfg.stop_below_gib(), "snap.stop_below_gib"));
+    let heavy_ok = any_ok
+        .clone()
+        .and_then(|()| free_space_ok(free, cfg.pause_below_gib(), "snap.pause_below_gib"));
+    if let Err(e) = &any_ok {
         eprintln!("warning: no snaps this run: {e}");
     }
+    let mut paused = Vec::new();
     for (tag, project) in &registry.projects {
-        if room.is_err() || !btrfs::is_subvolume(&project.path) {
+        if any_ok.is_err() || !btrfs::is_subvolume(&project.path) {
             continue;
         }
-        if let Err(e) = ready_build_dirs(work_dir, tag, &project.path, &build, args.dry_run) {
-            eprintln!("warning: snap {tag} skipped: {e}");
+        let heavy = match ready_build_dirs(work_dir, tag, &project.path, &build, args.dry_run) {
+            Ok(heavy) => heavy,
+            Err(e) => {
+                failures += 1;
+                eprintln!("snap {tag}: {e}");
+                continue;
+            }
+        };
+        if heavy && heavy_ok.is_err() {
+            paused.push(tag.as_str());
             continue;
         }
         match snap_lane(work_dir, tag, &project.path, now, args.dry_run) {
@@ -220,6 +289,14 @@ fn run_with_grace(
             }
         }
     }
+    if let (false, Err(e)) = (paused.is_empty(), &heavy_ok) {
+        eprintln!(
+            "warning: {e}; not snapped, as their snaps would hold build output: {}",
+            paused.join(", ")
+        );
+    }
+    let mut sleep = std::thread::sleep;
+    let mut pacer = Pacer::new(&cfg, &mut sleep);
     let root = work_dir.join(".grove").join("snaps");
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         // Only real directories: a symlink could lead out of the snaps dir.
@@ -229,14 +306,30 @@ fn run_with_grace(
         let tag = entry.file_name().to_string_lossy().into_owned();
         let result = if registry.projects.contains_key(&tag) {
             clear_gone_marker(work_dir, &tag, args.dry_run);
-            prune(work_dir, &tag, now, true, ret, args.dry_run)
+            prune(work_dir, &tag, now, true, ret, &mut pacer, args.dry_run)
         } else {
-            prune_gone(&grove_dir, work_dir, &tag, now, grace, ret, args.dry_run)
+            prune_gone(
+                &grove_dir,
+                work_dir,
+                &tag,
+                now,
+                grace,
+                ret,
+                &mut pacer,
+                args.dry_run,
+            )
         };
         if let Err(e) = result {
             failures += 1;
             eprintln!("prune {tag}: {e}");
         }
+    }
+    if pacer.deferred > 0 {
+        println!(
+            "{} snap(s) past the schedule are left for the next runs (at most {} per run)",
+            pacer.deferred,
+            cfg.thin_batch() * cfg.thin_max_batches().max(1)
+        );
     }
     let thinned = thin(
         work_dir,
@@ -303,6 +396,7 @@ fn write_gone_marker(work_dir: &Path, tag: &str, now: OffsetDateTime) -> Result<
 /// Prune the snaps of a lane that is not in the registry. Within the grace
 /// period they follow the normal schedule with the newest kept; after it,
 /// all of them go.
+#[allow(clippy::too_many_arguments)]
 fn prune_gone(
     grove_dir: &Path,
     work_dir: &Path,
@@ -310,6 +404,7 @@ fn prune_gone(
     now: OffsetDateTime,
     grace: time::Duration,
     ret: Retention,
+    pacer: &mut Pacer,
     dry_run: bool,
 ) -> Result<()> {
     let since = match gone_since(work_dir, tag) {
@@ -328,7 +423,7 @@ fn prune_gone(
         }
     };
     if now - since < grace {
-        return prune(work_dir, tag, now, true, ret, dry_run);
+        return prune(work_dir, tag, now, true, ret, pacer, dry_run);
     }
     let reason = format!(
         "lane {tag} gone since {}, grace {} h passed",
@@ -336,6 +431,10 @@ fn prune_gone(
         grace.whole_hours()
     );
     for snap in list_snaps(work_dir, tag) {
+        if !pacer.allow() {
+            // The rest, and the marker, wait for the next run.
+            return Ok(());
+        }
         if dry_run {
             println!("would delete {} ({reason})", snap.path.display());
             continue;
@@ -414,6 +513,7 @@ fn prune(
     now: OffsetDateTime,
     live: bool,
     ret: Retention,
+    pacer: &mut Pacer,
     dry_run: bool,
 ) -> Result<()> {
     let snaps = list_snaps(work_dir, tag);
@@ -421,6 +521,9 @@ fn prune(
     let keep = retained(&times, now, live, ret);
     for (snap, keep) in snaps.iter().zip(keep) {
         if !keep {
+            if !pacer.allow() {
+                continue;
+            }
             delete_snap(snap, tag, "past the hourly and daily schedule", dry_run)?;
         }
     }
@@ -455,60 +558,65 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB as f64
 }
 
-/// `Ok` when free data space allows new snaps: known, and at or above
-/// `snap.pause_below_gib`. Unknown free space takes no snaps either.
-pub fn free_space_allows_snaps(free: Option<u64>, cfg: &SnapConfig) -> Result<(), String> {
-    let line = cfg.pause_below_gib();
+/// `Ok` when free data space is known and at or above `line` GiB (the
+/// setting named `key`). Unknown free space is never `Ok`.
+pub fn free_space_ok(free: Option<u64>, line: u64, key: &str) -> Result<(), String> {
     match free {
         None => {
             Err("could not read \"Free (estimated)\" from `btrfs filesystem usage -b`".to_string())
         }
         Some(f) if f < line.saturating_mul(GIB) => Err(format!(
-            "only {:.1} GiB free data space, below the {line} GiB line (snap.pause_below_gib)",
+            "only {:.1} GiB free data space, below the {line} GiB line ({key})",
             gib(f)
         )),
         Some(_) => Ok(()),
     }
 }
 
-/// Make sure the build folders of a lane stay out of its snap. A missing or
-/// empty one is made an empty subvolume (under the lane lock; when another
-/// grove command holds it, that waits for the next run, and the snap is
-/// taken anyway since there is nothing in it). `Err` when one is a plain
-/// folder with files: the snap would pin its build output.
+/// Keep the build folders of a lane out of its snap where that can be done
+/// safely: a missing or empty one is made an empty subvolume (under the lane
+/// lock; when another grove command holds it, that waits for the next run).
+///
+/// Returns whether the lane's snap will still hold build output ("heavy"):
+/// no `build_subvolumes` are configured, or one is a plain folder with
+/// files. Such a lane is still snapped, build output and all, so it keeps
+/// its undo net; a warning says it needs `grove convert-build-dirs`. `Err`
+/// only when the lane cannot be checked.
 fn ready_build_dirs(
     work_dir: &Path,
     tag: &str,
     lane: &Path,
     build: &[PathBuf],
     dry_run: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    if build.is_empty() {
+        return Ok(true);
+    }
     let mut fix = Vec::new();
+    let mut full = Vec::new();
     for rel in build {
         match build_dirs::state(&lane.join(rel)) {
-            DirState::Full => {
-                return Err(format!(
-                    "{} is a plain folder with files, so a snap would hold its build output; \
-                     run `grove convert-build-dirs {tag}` first",
-                    lane.join(rel).display()
-                ));
-            }
+            DirState::Full => full.push(rel.display().to_string()),
             DirState::Missing | DirState::EmptyDir => fix.push(rel),
             DirState::Subvolume | DirState::Other => {}
         }
     }
-    if fix.is_empty() {
-        return Ok(());
+    if !full.is_empty() {
+        eprintln!(
+            "warning: {tag} has build output in plain folders ({}), and its snap holds it; \
+             run `grove convert-build-dirs {tag}`",
+            full.join(", ")
+        );
     }
-    if dry_run {
+    if fix.is_empty() || dry_run {
         for rel in fix {
             println!("would make {} an empty subvolume", lane.join(rel).display());
         }
-        return Ok(());
+        return Ok(!full.is_empty());
     }
     let Some(_lock) = build_dirs::try_lane_lock(work_dir, tag).map_err(|e| e.to_string())? else {
         eprintln!("note: lane lock of {tag} is held; its build subvolumes wait for the next run");
-        return still_clear(tag, lane, build);
+        return Ok(has_full(lane, build));
     };
     for rel in fix {
         let path = lane.join(rel);
@@ -530,23 +638,16 @@ fn ready_build_dirs(
             Err(e) => eprintln!("warning: {e}"),
         }
     }
-    still_clear(tag, lane, build)
+    Ok(has_full(lane, build))
 }
 
-/// Check again, just before the snap, that no build folder has filled up
-/// as a plain folder meanwhile (a build may have started in an empty one).
-fn still_clear(tag: &str, lane: &Path, build: &[PathBuf]) -> Result<(), String> {
-    match build
+/// Read again, just before the snap, whether a build folder is a plain
+/// folder with files (a build may have started in an empty one meanwhile):
+/// then the snap holds build output.
+fn has_full(lane: &Path, build: &[PathBuf]) -> bool {
+    build
         .iter()
-        .find(|rel| build_dirs::state(&lane.join(rel)) == DirState::Full)
-    {
-        Some(rel) => Err(format!(
-            "{} filled up as a plain folder before it could become a subvolume; \
-             run `grove convert-build-dirs {tag}`",
-            lane.join(rel).display()
-        )),
-        None => Ok(()),
-    }
+        .any(|rel| build_dirs::state(&lane.join(rel)) == DirState::Full)
 }
 
 /// A snap that thinning may delete.

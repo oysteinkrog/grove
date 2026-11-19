@@ -49,9 +49,13 @@ pub struct SnapConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_daily: Option<u32>,
     /// Below this much "Free (estimated)" data space, in GiB, no new snaps
-    /// are taken (default 120).
+    /// are taken of lanes whose snap would hold build output (default 120).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_below_gib: Option<u64>,
+    /// Below this much free data space, in GiB, no snaps at all are taken,
+    /// not even of lanes whose build folders are subvolumes (default 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_below_gib: Option<u64>,
     /// Below this much free data space, in GiB, old snaps are thinned until
     /// free space is back above it (default 80).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +84,9 @@ impl SnapConfig {
     }
     pub fn pause_below_gib(&self) -> u64 {
         self.pause_below_gib.unwrap_or(120)
+    }
+    pub fn stop_below_gib(&self) -> u64 {
+        self.stop_below_gib.unwrap_or(20)
     }
     pub fn thin_below_gib(&self) -> u64 {
         self.thin_below_gib.unwrap_or(80)

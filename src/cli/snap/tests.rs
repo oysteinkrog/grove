@@ -49,7 +49,9 @@ fn retention_keeps_hourly_daily_and_the_newest() {
 fn old_schedule(grove_dir: &Path) {
     std::fs::write(
         grove_dir.join("config.json"),
-        r#"{"schema_version": 1, "snap": {"keep_hourly": 24, "pause_below_gib": 0, "thin_below_gib": 0}}"#,
+        r#"{"schema_version": 1, "snap": {"keep_hourly": 24, "pause_below_gib": 0,
+            "stop_below_gib": 0, "thin_below_gib": 0, "thin_pause_secs": 0,
+            "thin_max_batches": 1000}}"#,
     )
     .unwrap();
 }
@@ -409,14 +411,16 @@ fn grace_period_comes_from_the_environment() {
 fn free_space_lines() {
     let cfg = SnapConfig::default();
     let gib = 1u64 << 30;
-    assert!(free_space_allows_snaps(Some(120 * gib), &cfg).is_ok());
-    assert!(free_space_allows_snaps(Some(119 * gib), &cfg).is_err());
-    assert!(free_space_allows_snaps(None, &cfg).is_err());
+    let line = cfg.pause_below_gib();
+    assert!(free_space_ok(Some(120 * gib), line, "k").is_ok());
+    assert!(free_space_ok(Some(119 * gib), line, "k").is_err());
+    assert!(free_space_ok(None, line, "k").is_err());
+    assert_eq!(cfg.stop_below_gib(), 20);
     let off = SnapConfig {
         pause_below_gib: Some(0),
         ..Default::default()
     };
-    assert!(free_space_allows_snaps(Some(0), &off).is_ok());
+    assert!(free_space_ok(Some(0), off.pause_below_gib(), "k").is_ok());
 }
 
 #[test]
@@ -543,7 +547,7 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
 }
 
 #[test]
-fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
+fn an_unconverted_lane_is_still_snapped_with_its_build_output() {
     let Some(tmp) = crate::git::btrfs::tests::btrfs_scratch() else {
         return;
     };
@@ -555,7 +559,7 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
     std::fs::write(
         grove_dir.join("config.json"),
         r#"{"schema_version": 1, "build_subvolumes": ["rust/target", "artifacts"],
-            "snap": {"pause_below_gib": 0, "thin_below_gib": 0}}"#,
+            "snap": {"pause_below_gib": 0, "stop_below_gib": 0, "thin_below_gib": 0}}"#,
     )
     .unwrap();
     let lane = work_dir.join("lane");
@@ -571,9 +575,12 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
 
     let t0 = datetime!(2026-11-10 10:00 UTC);
     run_at(&args, &cx, t0).unwrap();
-    assert!(list_snaps(&work_dir, "lane").is_empty());
-    // Nothing was changed in the skipped lane.
-    assert!(!btrfs::is_subvolume(&lane.join("artifacts")));
+    // Snapped the old way, build output included, so the lane keeps its
+    // undo net; the empty build folder became a subvolume.
+    let snaps = list_snaps(&work_dir, "lane");
+    assert_eq!(snaps.len(), 1);
+    assert!(snaps[0].path.join("rust/target/big").is_file());
+    assert!(btrfs::is_subvolume(&lane.join("artifacts")));
 
     // Converted by hand (what `grove convert-build-dirs` does): the next run
     // makes the empty folder a subvolume and snaps the lane without the
@@ -583,9 +590,8 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
     std::fs::write(lane.join("rust/target/new"), "new build").unwrap();
     run_at(&args, &cx, t0 + time::Duration::hours(1)).unwrap();
     let snaps = list_snaps(&work_dir, "lane");
-    assert_eq!(snaps.len(), 1);
-    assert!(btrfs::is_subvolume(&lane.join("artifacts")));
-    let snap = &snaps[0].path;
+    assert_eq!(snaps.len(), 2);
+    let snap = &snaps[1].path;
     assert!(snap.join("work.txt").is_file());
     assert!(!snap.join("rust/target/new").exists());
     // The trash folder is in the snap, but it held what earlier snaps held.
@@ -627,4 +633,111 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
         btrfs::delete_subvolume(&s.path, &[]).unwrap();
     }
     btrfs::delete_subvolume(&lane, &[lane.join("rust/target"), lane.join("artifacts")]).unwrap();
+}
+
+#[test]
+fn pacer_spreads_deletes_and_stops_at_the_run_budget() {
+    let cfg = SnapConfig {
+        thin_batch: Some(2),
+        thin_max_batches: Some(3),
+        thin_pause_secs: Some(9),
+        ..Default::default()
+    };
+    let mut slept = Vec::new();
+    let mut sleep = |d| slept.push(d);
+    let mut pacer = Pacer::new(&cfg, &mut sleep);
+    let allowed = (0..10).filter(|_| pacer.allow()).count();
+    let deferred = pacer.deferred;
+    assert_eq!(allowed, 6);
+    assert_eq!(deferred, 4);
+    assert_eq!(slept, vec![std::time::Duration::from_secs(9); 2]);
+}
+
+#[test]
+fn the_retention_cut_is_spread_over_runs() {
+    let Some(tmp) = crate::git::btrfs::tests::btrfs_scratch() else {
+        return;
+    };
+    let work_dir = tmp.path().to_path_buf();
+    let main = work_dir.join("master");
+    std::fs::create_dir_all(&main).unwrap();
+    let grove_dir = work_dir.join(".grove");
+    std::fs::create_dir_all(&grove_dir).unwrap();
+    std::fs::write(
+        grove_dir.join("config.json"),
+        r#"{"schema_version": 1, "snap": {"keep_hourly": 2, "keep_daily": 0,
+            "pause_below_gib": 0, "stop_below_gib": 0, "thin_below_gib": 0,
+            "thin_batch": 2, "thin_max_batches": 2, "thin_pause_secs": 0}}"#,
+    )
+    .unwrap();
+    let src = work_dir.join("src");
+    btrfs::create_subvolume(&src).unwrap();
+    // A registered lane that is a plain folder: snapped by fake_snap only.
+    let live_dir = work_dir.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    Registry::insert_on_disk(&grove_dir, "live".into(), registered(&live_dir)).unwrap();
+    let now = datetime!(2026-11-10 12:30 UTC);
+    for h in 0..10 {
+        fake_snap(&work_dir, &src, "live", now - time::Duration::hours(h));
+    }
+    let cx = context(&main, &work_dir);
+    let args = SnapArgs { dry_run: false };
+    btrfs::TEST_FLOOR_GIB.with(|c| c.set(Some(0)));
+    // 10 snaps, 2 kept: 8 past the schedule, 4 per run.
+    run_at(&args, &cx, now).unwrap();
+    assert_eq!(list_snaps(&work_dir, "live").len(), 6);
+    run_at(&args, &cx, now).unwrap();
+    assert_eq!(list_snaps(&work_dir, "live").len(), 2);
+    run_at(&args, &cx, now).unwrap();
+    assert_eq!(list_snaps(&work_dir, "live").len(), 2);
+    for s in list_snaps(&work_dir, "live") {
+        btrfs::delete_subvolume(&s.path, &[]).unwrap();
+    }
+    btrfs::delete_subvolume(&src, &[]).unwrap();
+}
+
+#[test]
+fn under_the_pause_line_only_converted_lanes_are_snapped() {
+    let Some(tmp) = crate::git::btrfs::tests::btrfs_scratch() else {
+        return;
+    };
+    let work_dir = tmp.path().to_path_buf();
+    let main = work_dir.join("master");
+    std::fs::create_dir_all(&main).unwrap();
+    let grove_dir = work_dir.join(".grove");
+    std::fs::create_dir_all(&grove_dir).unwrap();
+    // The pause line far above any real free space, the stop line at 0.
+    std::fs::write(
+        grove_dir.join("config.json"),
+        r#"{"schema_version": 1, "build_subvolumes": ["target"],
+            "snap": {"pause_below_gib": 100000000, "stop_below_gib": 0, "thin_below_gib": 0}}"#,
+    )
+    .unwrap();
+    let plain = work_dir.join("plain");
+    btrfs::create_subvolume(&plain).unwrap();
+    std::fs::create_dir(plain.join("target")).unwrap();
+    std::fs::write(plain.join("target/o"), "build").unwrap();
+    let done = work_dir.join("done");
+    btrfs::create_subvolume(&done).unwrap();
+    std::fs::write(done.join("src.rs"), "code").unwrap();
+    Registry::insert_on_disk(&grove_dir, "plain".into(), registered(&plain)).unwrap();
+    Registry::insert_on_disk(&grove_dir, "done".into(), registered(&done)).unwrap();
+    let cx = context(&main, &work_dir);
+    btrfs::TEST_FLOOR_GIB.with(|c| c.set(Some(0)));
+    run_at(
+        &SnapArgs { dry_run: false },
+        &cx,
+        datetime!(2026-11-10 12:00 UTC),
+    )
+    .unwrap();
+    assert!(list_snaps(&work_dir, "plain").is_empty());
+    assert_eq!(list_snaps(&work_dir, "done").len(), 1);
+    // The converted lane's missing build folder became a subvolume.
+    assert!(btrfs::is_subvolume(&done.join("target")));
+
+    for s in list_snaps(&work_dir, "done") {
+        btrfs::delete_subvolume(&s.path, &[]).unwrap();
+    }
+    btrfs::delete_subvolume(&done, &[done.join("target")]).unwrap();
+    btrfs::delete_subvolume(&plain, &[]).unwrap();
 }
