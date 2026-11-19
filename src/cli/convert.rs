@@ -240,13 +240,36 @@ mod tests {
         unchanged(&lane);
         std::fs::remove_file(pid.join("cwd")).unwrap();
 
+        // A flock is held until every copy of its file descriptor is closed,
+        // and a child that another test thread forks holds a copy until it
+        // runs exec. So a lock just released can still read as held for a
+        // moment: retry briefly.
+        let retry = |f: &mut dyn FnMut() -> bool| {
+            for _ in 0..100 {
+                if f() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("still busy after 2 s");
+        };
+
         // Another grove command holds the lane lock.
-        let held = build_dirs::try_lane_lock(&work_dir, "lane").unwrap().unwrap();
-        assert!(run_with(&args(false), &cx, &proc, no_jobs).is_err());
+        let mut held = None;
+        retry(&mut || {
+            held = build_dirs::try_lane_lock(&work_dir, "lane").unwrap();
+            held.is_some()
+        });
+        let err = run_with(&args(false), &cx, &proc, no_jobs).unwrap_err();
+        assert!(err.to_string().contains("lane lock"), "{err}");
         unchanged(&lane);
         drop(held);
 
-        run_with(&args(false), &cx, &proc, no_jobs).unwrap();
+        retry(&mut || match run_with(&args(false), &cx, &proc, no_jobs) {
+            Ok(()) => true,
+            Err(e) if e.to_string().contains("lane lock") => false,
+            Err(e) => panic!("{e}"),
+        });
         for rel in ["rust/target", "artifacts", "BUILD"] {
             assert!(btrfs::is_subvolume(&lane.join(rel)), "{rel}");
             assert!(std::fs::read_dir(lane.join(rel)).unwrap().next().is_none());

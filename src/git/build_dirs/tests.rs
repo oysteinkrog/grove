@@ -118,7 +118,16 @@ fn build_folders_become_subvolumes_and_full_ones_go_to_trash() {
     assert!(held.is_some());
     assert!(try_lane_lock(tmp.path(), "lane").unwrap().is_none());
     drop(held);
-    assert!(try_lane_lock(tmp.path(), "lane").unwrap().is_some());
+    // A child forked by another test thread may hold a copy of the closed
+    // descriptor until its exec; give it a moment.
+    let again = (0..100).any(|_| {
+        let got = try_lane_lock(tmp.path(), "lane").unwrap().is_some();
+        if !got {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        got
+    });
+    assert!(again);
 
     for p in [&snap, &fork, &cold, &lane] {
         let nested: Vec<_> = rels[..3].iter().map(|r| p.join(r)).collect();
