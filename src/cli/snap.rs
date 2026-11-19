@@ -16,15 +16,19 @@
 //! `build_subvolumes` config are nested subvolumes (see
 //! [`crate::git::build_dirs`]). A run makes a missing or empty one a
 //! subvolume, under the lane lock. A lane where one is still a plain folder
-//! with files is not snapped (a warning says so) until
-//! `grove convert-build-dirs` has run on it.
+//! with files is snapped the old way, build output included, with a warning
+//! that it needs `grove convert-build-dirs`.
 //!
 //! Free data space ("Free (estimated)" in `btrfs filesystem usage`) guards
-//! the disk. Below `snap.pause_below_gib` (120) no new snaps are taken.
+//! the disk. Below `snap.pause_below_gib` (120) lanes whose snap would hold
+//! build output are not snapped; converted lanes still are. Below
+//! `snap.stop_below_gib` (20) nothing is snapped.
 //! Below `snap.thin_below_gib` (80) old snaps are deleted in small batches,
 //! snaps that hold build output first, then the oldest, never the newest of
 //! a registered lane; free space is read again after each batch, and the
-//! thinning stops once it is back above the line.
+//! thinning stops once it is back above the line. Snaps past the hourly and
+//! daily schedule are deleted on the same pace, at most
+//! `snap.thin_batch` times `snap.thin_max_batches` per run.
 //!
 //! When a lane is no longer in the registry, its snaps are kept on that
 //! schedule (newest included) for a grace period, so a `grove done` by

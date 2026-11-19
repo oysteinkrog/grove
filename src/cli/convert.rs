@@ -2,8 +2,9 @@
 //! nested subvolumes, once.
 //!
 //! A lane made before `build_subvolumes` was set has its build folders as
-//! plain folders, and `grove snap` skips such a lane, since each snap would
-//! pin its build output. This converts one lane:
+//! plain folders. `grove snap` still snaps such a lane, but each snap pins
+//! that hour's build output, and below `snap.pause_below_gib` it is not
+//! snapped at all. This converts one lane:
 //!
 //! 1. Refuses when another grove command holds the lane lock, when a jobd
 //!    job (waiting or running) has its working directory in the lane, or
