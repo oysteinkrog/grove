@@ -219,6 +219,22 @@ mod tests {
             assert!(!btrfs::is_subvolume(&lane.join("artifacts")));
         };
 
+        // A flock is held until every copy of its file descriptor is closed,
+        // and a child that another test thread forks holds a copy until it
+        // runs exec. So a lane lock the last call just released can still
+        // read as held for a moment: retry a call that fails on it.
+        let run = |queue: &dyn Fn() -> Result<String, String>| {
+            for _ in 0..100 {
+                match run_with(&args(false), &cx, &proc, queue) {
+                    Err(e) if e.to_string().contains("lane lock") => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    other => return other,
+                }
+            }
+            panic!("lane lock still held after 2 s");
+        };
+
         // Dry run: nothing changes.
         run_with(&args(true), &cx, &proc, no_jobs).unwrap();
         unchanged(&lane);
@@ -228,11 +244,12 @@ mod tests {
             r#"{{"jobs": [{{"id": "j1", "state": "running", "cwd": "{}"}}]}}"#,
             lane.join("rust").display()
         );
-        let err = run_with(&args(false), &cx, &proc, || Ok(job.clone())).unwrap_err();
+        let err = run(&|| Ok(job.clone())).unwrap_err();
         assert!(err.to_string().contains("j1"), "{err}");
         unchanged(&lane);
         // jobd cannot be asked.
-        assert!(run_with(&args(false), &cx, &proc, || Err("no jobd".into())).is_err());
+        let err = run(&|| Err("no jobd".into())).unwrap_err();
+        assert!(err.to_string().contains("no jobd"), "{err}");
         unchanged(&lane);
 
         // A process works in a build folder.
@@ -240,41 +257,27 @@ mod tests {
         std::fs::create_dir_all(pid.join("fd")).unwrap();
         std::fs::write(pid.join("comm"), "cargo\n").unwrap();
         std::os::unix::fs::symlink(lane.join("rust/target/debug"), pid.join("cwd")).unwrap();
-        let err = run_with(&args(false), &cx, &proc, no_jobs).unwrap_err();
+        let err = run(&no_jobs).unwrap_err();
         assert!(err.to_string().contains("4242 (cargo)"), "{err}");
         unchanged(&lane);
         std::fs::remove_file(pid.join("cwd")).unwrap();
 
-        // A flock is held until every copy of its file descriptor is closed,
-        // and a child that another test thread forks holds a copy until it
-        // runs exec. So a lock just released can still read as held for a
-        // moment: retry briefly.
-        let retry = |f: &mut dyn FnMut() -> bool| {
-            for _ in 0..100 {
-                if f() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            panic!("still busy after 2 s");
-        };
-
         // Another grove command holds the lane lock.
         let mut held = None;
-        retry(&mut || {
+        for _ in 0..100 {
             held = build_dirs::try_lane_lock(&work_dir, "lane").unwrap();
-            held.is_some()
-        });
+            if held.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(held.is_some());
         let err = run_with(&args(false), &cx, &proc, no_jobs).unwrap_err();
         assert!(err.to_string().contains("lane lock"), "{err}");
         unchanged(&lane);
         drop(held);
 
-        retry(&mut || match run_with(&args(false), &cx, &proc, no_jobs) {
-            Ok(()) => true,
-            Err(e) if e.to_string().contains("lane lock") => false,
-            Err(e) => panic!("{e}"),
-        });
+        run(&no_jobs).unwrap();
         for rel in ["rust/target", "artifacts", "BUILD"] {
             assert!(btrfs::is_subvolume(&lane.join(rel)), "{rel}");
             assert!(std::fs::read_dir(lane.join(rel)).unwrap().next().is_none());
@@ -295,7 +298,7 @@ mod tests {
         assert!(old[0].join("debug/app").is_file());
 
         // Twice is a no-op.
-        run_with(&args(false), &cx, &proc, no_jobs).unwrap();
+        run(&no_jobs).unwrap();
 
         let nested: Vec<_> = ["rust/target", "artifacts", "BUILD"]
             .iter()
