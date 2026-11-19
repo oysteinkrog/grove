@@ -121,6 +121,7 @@ mod tests {
                 shell_command: Some("fish".to_string()),
             }),
             default_base: Some("develop".to_string()),
+            ..Default::default()
         };
         let resolved = merge(&manifest, "myrepo", Some(&per_repo)).unwrap();
         assert_eq!(resolved.default_base, "develop");
@@ -146,6 +147,7 @@ mod tests {
             schema_version: 1,
             launch: None,
             default_base: None,
+            ..Default::default()
         };
         let resolved = merge(&manifest, "myrepo", Some(&per_repo)).unwrap();
         // Should inherit global values

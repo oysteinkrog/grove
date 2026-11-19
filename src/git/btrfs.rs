@@ -348,6 +348,10 @@ pub fn delete_subvolume(path: &Path, nested: &[PathBuf]) -> Result<Deleted, Btrf
 pub struct Headroom {
     pub unallocated: u64,
     pub metadata_free: u64,
+    /// "Free (estimated)": unused space in data chunks plus unallocated
+    /// space, by the data ratio. This is the number that runs out when build
+    /// output fills the disk. `None` when the line is missing.
+    pub free_estimated: Option<u64>,
 }
 
 /// Environment variable with the headroom floor in GiB (default 16).
@@ -369,10 +373,14 @@ pub fn headroom(path: &Path) -> Option<Headroom> {
 pub fn parse_usage(text: &str) -> Option<Headroom> {
     let mut unallocated = None;
     let mut metadata_free = None;
+    let mut free_estimated = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(v) = line.strip_prefix("Device unallocated:") {
             unallocated = v.split_whitespace().next()?.parse().ok();
+        } else if let Some(v) = line.strip_prefix("Free (estimated):") {
+            // "Free (estimated):    102338338816  (min: 100727199744)"
+            free_estimated = v.split_whitespace().next().and_then(|n| n.parse().ok());
         } else if line.starts_with("Metadata,") {
             // "Metadata,DUP: Size:244276264960, Used:202778607616 (83.01%)"
             let num = |key: &str| -> Option<u64> {
@@ -390,6 +398,7 @@ pub fn parse_usage(text: &str) -> Option<Headroom> {
     Some(Headroom {
         unallocated: unallocated?,
         metadata_free: metadata_free?,
+        free_estimated,
     })
 }
 
@@ -454,14 +463,18 @@ pub(crate) mod tests {
 
     #[test]
     fn usage_output_is_parsed() {
-        let text = "Overall:\n    Device size:\t\t     3996490993664\n    Device unallocated:\t\t       94425124864\n\nData,single: Size:3413446230016, Used:3099835822080 (90.81%)\n\nMetadata,DUP: Size:244276264960, Used:202778607616 (83.01%)\n";
+        let text = "Overall:\n    Device size:\t\t     3996490993664\n    Device unallocated:\t\t       94425124864\n    Free (estimated):\t\t      102338338816\t(min: 100727199744)\n\nData,single: Size:3413446230016, Used:3099835822080 (90.81%)\n\nMetadata,DUP: Size:244276264960, Used:202778607616 (83.01%)\n";
         assert_eq!(
             parse_usage(text),
             Some(Headroom {
                 unallocated: 94_425_124_864,
                 metadata_free: 244_276_264_960 - 202_778_607_616,
+                free_estimated: Some(102_338_338_816),
             })
         );
+        // Without the line: still parsed, no estimate.
+        let old = "    Device unallocated:\t\t 5\nMetadata,DUP: Size:10, Used:4 (40%)\n";
+        assert_eq!(parse_usage(old).unwrap().free_estimated, None);
         assert_eq!(parse_usage("garbage"), None);
     }
 
@@ -471,6 +484,7 @@ pub(crate) mod tests {
         let room = |u, m| Headroom {
             unallocated: u * gib,
             metadata_free: m * gib,
+            free_estimated: None,
         };
         assert!(headroom_ok(room(10, 7), 16).is_ok());
         assert!(headroom_ok(room(10, 5), 16).is_err());
