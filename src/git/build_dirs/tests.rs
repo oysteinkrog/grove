@@ -11,7 +11,11 @@ fn jobs_in_lane_matches_cwd_inside_the_lane_only() {
     ]}"#;
     let got = jobs_in_lane(json, Path::new("/w/lane")).unwrap();
     assert_eq!(got, vec!["a (running)", "b (waiting)"]);
-    assert!(jobs_in_lane(r#"{"jobs": []}"#, Path::new("/w/lane")).unwrap().is_empty());
+    assert!(
+        jobs_in_lane(r#"{"jobs": []}"#, Path::new("/w/lane"))
+            .unwrap()
+            .is_empty()
+    );
     assert!(jobs_in_lane("not json", Path::new("/w/lane")).is_err());
     assert!(jobs_in_lane(r#"{"x": 1}"#, Path::new("/w/lane")).is_err());
 }
@@ -79,10 +83,18 @@ fn build_folders_become_subvolumes_and_full_ones_go_to_trash() {
     assert!(btrfs::is_subvolume(&lane.join("artifacts")));
     assert!(btrfs::is_subvolume(&lane.join("BUILD")));
     assert_eq!(state(&lane.join("BUILD")), DirState::Subvolume);
-    assert!(std::fs::read_dir(lane.join("BUILD")).unwrap().next().is_none());
+    assert!(
+        std::fs::read_dir(lane.join("BUILD"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     assert!(lane.join("afile").is_file());
     let trash = lane.join(TRASH_DIR);
-    assert_eq!(std::fs::read_to_string(trash.join(".gitignore")).unwrap(), "*\n");
+    assert_eq!(
+        std::fs::read_to_string(trash.join(".gitignore")).unwrap(),
+        "*\n"
+    );
     let moved: Vec<_> = std::fs::read_dir(&trash)
         .unwrap()
         .flatten()
@@ -91,7 +103,10 @@ fn build_folders_become_subvolumes_and_full_ones_go_to_trash() {
         .collect();
     assert_eq!(moved.len(), 1);
     assert!(trash.join(&moved[0]).join("x/o.obj").is_file());
-    assert!(notes.iter().any(|n| n.contains("lane-trash-purge")), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("lane-trash-purge")),
+        "{notes:?}"
+    );
 
     // A lane snapshot leaves the build subvolumes out.
     std::fs::write(lane.join("rust/target/big"), "build output").unwrap();
@@ -104,7 +119,10 @@ fn build_folders_become_subvolumes_and_full_ones_go_to_trash() {
     btrfs::snapshot(&lane, &fork, false).unwrap();
     let notes = prepare_new_lane(&fork, &rels[..2], Some(&lane));
     assert!(btrfs::is_subvolume(&fork.join("rust/target")), "{notes:?}");
-    assert_eq!(std::fs::read_to_string(fork.join("rust/target/big")).unwrap(), "build output");
+    assert_eq!(
+        std::fs::read_to_string(fork.join("rust/target/big")).unwrap(),
+        "build output"
+    );
 
     // Without it, an empty one.
     let cold = tmp.path().join("cold");

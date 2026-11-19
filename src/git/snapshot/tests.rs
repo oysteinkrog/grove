@@ -415,7 +415,11 @@ fn fast_delete_removes_the_lane_and_only_its_registration() {
     );
     std::fs::remove_file(lane.join("new.txt")).unwrap();
     git(&f.main, &["worktree", "lock", lane.to_str().unwrap()]);
-    assert!(backend.remove_subvolume_lane(&f.main, &lane, true, &[]).is_err());
+    assert!(
+        backend
+            .remove_subvolume_lane(&f.main, &lane, true, &[])
+            .is_err()
+    );
     git(&f.main, &["worktree", "unlock", lane.to_str().unwrap()]);
     assert!(lane.join("a.txt").exists());
 
@@ -426,7 +430,11 @@ fn fast_delete_removes_the_lane_and_only_its_registration() {
             .remove_subvolume_lane(&f.main, &lane, false, &[])
             .is_err()
     );
-    assert!(backend.remove_subvolume_lane(&f.main, &lane, true, &[]).unwrap());
+    assert!(
+        backend
+            .remove_subvolume_lane(&f.main, &lane, true, &[])
+            .unwrap()
+    );
     assert!(!lane.exists());
     let list = git(&f.main, &["worktree", "list", "--porcelain"]);
     assert!(!list.contains(lane.to_str().unwrap()), "{list}");

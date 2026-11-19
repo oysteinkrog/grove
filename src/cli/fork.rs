@@ -119,7 +119,9 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
         how = kind;
     }
     if args.warm && how != "snapshot" {
-        eprintln!("note: --warm applies to snapshot lanes only; this fork starts with a cold build");
+        eprintln!(
+            "note: --warm applies to snapshot lanes only; this fork starts with a cold build"
+        );
     }
     if !reflinked {
         // A plain checkout writes every tracked file: serialize it too.

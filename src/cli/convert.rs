@@ -59,7 +59,10 @@ pub fn run_with(
         .projects
         .get(tag)
         .ok_or_else(|| anyhow!("'{tag}' is not registered"))?;
-    let lane = project.path.canonicalize().unwrap_or_else(|_| project.path.clone());
+    let lane = project
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| project.path.clone());
     if !btrfs::is_own_subvolume(&lane) {
         bail!(
             "{} is not a btrfs subvolume owned by you; only snapshot lanes have build subvolumes",
@@ -98,8 +101,8 @@ pub fn run_with(
         bail!("another grove command holds the lane lock of '{tag}'; try again later");
     };
     if !args.skip_job_check {
-        let text =
-            queue().map_err(|e| anyhow!("{e}; pass --skip-job-check if this machine has no jobd"))?;
+        let text = queue()
+            .map_err(|e| anyhow!("{e}; pass --skip-job-check if this machine has no jobd"))?;
         let jobs = build_dirs::jobs_in_lane(&text, &lane).map_err(|e| anyhow!("{e}"))?;
         if !jobs.is_empty() {
             bail!(
@@ -121,8 +124,8 @@ pub fn run_with(
         }
     };
     check_users()?;
-    let _machine = crate::machine_lock::MachineLock::acquire("convert", tag)
-        .map_err(|e| anyhow!("{e}"))?;
+    let _machine =
+        crate::machine_lock::MachineLock::acquire("convert", tag).map_err(|e| anyhow!("{e}"))?;
     // Waiting for the machine lock may have taken a while.
     check_users()?;
 
@@ -279,7 +282,12 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("rust_target."))
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("rust_target.")
+            })
             .collect();
         assert_eq!(old.len(), 1);
         assert!(old[0].join("debug/app").is_file());

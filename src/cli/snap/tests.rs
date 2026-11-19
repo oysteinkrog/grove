@@ -422,7 +422,13 @@ fn free_space_lines() {
 #[test]
 fn default_retention_is_six_hourly_and_three_daily() {
     let ret = Retention::from(&SnapConfig::default());
-    assert_eq!(ret, Retention { hourly: 6, daily: 3 });
+    assert_eq!(
+        ret,
+        Retention {
+            hourly: 6,
+            daily: 3
+        }
+    );
     let now = datetime!(2026-11-10 12:30 UTC);
     let times: Vec<_> = (0..10)
         .rev()
@@ -464,7 +470,15 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
         .into_iter()
         .map(|c| c.snap.path)
         .collect();
-    assert_eq!(order, vec![live_heavy.clone(), live_old.clone(), gone_old.clone(), gone_new.clone()]);
+    assert_eq!(
+        order,
+        vec![
+            live_heavy.clone(),
+            live_old.clone(),
+            gone_old.clone(),
+            gone_new.clone()
+        ]
+    );
 
     let gib = 1u64 << 30;
     let cfg = SnapConfig {
@@ -474,7 +488,16 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
         ..Default::default()
     };
     // Dry run: one batch listed, nothing deleted.
-    let n = thin(&work_dir, &registry, &build, &cfg, || Some(10 * gib), |_| {}, true).unwrap();
+    let n = thin(
+        &work_dir,
+        &registry,
+        &build,
+        &cfg,
+        || Some(10 * gib),
+        |_| {},
+        true,
+    )
+    .unwrap();
     assert_eq!(n, 2);
     assert!(live_heavy.exists());
 
@@ -497,7 +520,16 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
     assert_eq!(slept, vec![std::time::Duration::from_secs(7)]);
 
     // Still low: everything but the newest of the registered lane goes.
-    let n = thin(&work_dir, &registry, &build, &cfg, || Some(gib), |_| {}, false).unwrap();
+    let n = thin(
+        &work_dir,
+        &registry,
+        &build,
+        &cfg,
+        || Some(gib),
+        |_| {},
+        false,
+    )
+    .unwrap();
     assert_eq!(n, 2);
     assert!(!gone_old.exists() && !gone_new.exists());
     assert!(live_newest.exists());
@@ -557,7 +589,11 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
     assert!(snap.join("work.txt").is_file());
     assert!(!snap.join("rust/target/new").exists());
     // The trash folder is in the snap, but it held what earlier snaps held.
-    assert!(snap.join(".grove-trash").join(trashed.file_name().unwrap()).exists());
+    assert!(
+        snap.join(".grove-trash")
+            .join(trashed.file_name().unwrap())
+            .exists()
+    );
 
     // Restore recreates the build subvolumes empty.
     let name = snap.file_name().unwrap().to_string_lossy().into_owned();
@@ -565,7 +601,14 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
     // The snap needs the same .git as the lane: take a fresh one.
     run_at(&args, &cx, t0 + time::Duration::hours(2)).unwrap();
     let snaps = list_snaps(&work_dir, "lane");
-    let newest = snaps.last().unwrap().path.file_name().unwrap().to_string_lossy().into_owned();
+    let newest = snaps
+        .last()
+        .unwrap()
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_ne!(newest, name);
     run_restore(&cx, "lane", &newest, None).unwrap();
     assert!(btrfs::is_subvolume(&lane.join("rust/target")));
@@ -573,7 +616,10 @@ fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
     assert!(!lane.join("rust/target/new").exists());
     assert!(lane.join("work.txt").is_file());
 
-    for e in std::fs::read_dir(work_dir.join(".archive")).unwrap().flatten() {
+    for e in std::fs::read_dir(work_dir.join(".archive"))
+        .unwrap()
+        .flatten()
+    {
         let p = e.path();
         btrfs::delete_subvolume(&p, &[p.join("rust/target"), p.join("artifacts")]).unwrap();
     }

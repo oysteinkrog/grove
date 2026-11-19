@@ -149,6 +149,7 @@ pub fn run(args: &NewArgs, cx: &RepoContext) -> Result<()> {
 /// copy. Returns how it was made, or `None` when neither could be used and
 /// nothing was changed; the caller then makes a plain worktree.
 /// `source_lock` is held until the source's files and index are captured.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_from_source(
     backend: &ShellBackend,
     cx: &RepoContext,
@@ -174,7 +175,8 @@ pub(crate) fn add_from_source(
             // The lane is not registered yet, so nothing else uses it.
             match crate::config::repo::lane_layout(&cx.resolved.work_dir) {
                 Ok((build, _)) => {
-                    for note in crate::git::build_dirs::prepare_new_lane(target, &build, warm_from) {
+                    for note in crate::git::build_dirs::prepare_new_lane(target, &build, warm_from)
+                    {
                         println!("  {note}");
                     }
                 }

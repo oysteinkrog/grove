@@ -460,9 +460,9 @@ fn gib(bytes: u64) -> f64 {
 pub fn free_space_allows_snaps(free: Option<u64>, cfg: &SnapConfig) -> Result<(), String> {
     let line = cfg.pause_below_gib();
     match free {
-        None => Err(
-            "could not read \"Free (estimated)\" from `btrfs filesystem usage -b`".to_string(),
-        ),
+        None => {
+            Err("could not read \"Free (estimated)\" from `btrfs filesystem usage -b`".to_string())
+        }
         Some(f) if f < line.saturating_mul(GIB) => Err(format!(
             "only {:.1} GiB free data space, below the {line} GiB line (snap.pause_below_gib)",
             gib(f)
@@ -513,7 +513,8 @@ fn ready_build_dirs(
     for rel in fix {
         let path = lane.join(rel);
         if build_dirs::state(&path) == DirState::EmptyDir {
-            let users = build_dirs::processes_using(Path::new("/proc"), std::slice::from_ref(&path));
+            let users =
+                build_dirs::processes_using(Path::new("/proc"), std::slice::from_ref(&path));
             if !users.is_empty() {
                 eprintln!(
                     "note: {} is in use ({}); left for the next run",
@@ -773,7 +774,9 @@ pub fn run_restore(cx: &RepoContext, tag: &str, name: &str, file: Option<&Path>)
                     trashed = true;
                     build_dirs::make_empty_subvolume(lane, rel)
                 }),
-                DirState::Missing | DirState::EmptyDir => build_dirs::make_empty_subvolume(lane, rel),
+                DirState::Missing | DirState::EmptyDir => {
+                    build_dirs::make_empty_subvolume(lane, rel)
+                }
                 _ => Ok(false),
             };
             if let Err(e) = made {

@@ -270,15 +270,17 @@ mod tests {
     #[test]
     fn unknown_snap_key_is_an_error() {
         let dir = TempDir::new().unwrap();
-        write_config(dir.path(), r#"{"schema_version": 1, "snap": {"keep_hourli": 2}}"#);
+        write_config(
+            dir.path(),
+            r#"{"schema_version": 1, "snap": {"keep_hourli": 2}}"#,
+        );
         assert!(lane_layout(dir.path()).is_err());
     }
 
     #[test]
     fn bad_build_subvolume_entries_are_refused() {
         let bad = |v: &[&str]| {
-            validate_build_subvolumes(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-                .is_err()
+            validate_build_subvolumes(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err()
         };
         assert!(bad(&["/abs"]));
         assert!(bad(&["../up"]));

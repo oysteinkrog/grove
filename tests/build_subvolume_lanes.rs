@@ -145,9 +145,8 @@ fn build_folders_are_subvolumes_in_new_and_forked_lanes() {
     )
     .unwrap();
     let lane = |tag: &str| work_dir.join(".scratch").join(tag);
-    let empty_subvol = |p: &Path| {
-        btrfs::is_subvolume(p) && std::fs::read_dir(p).unwrap().next().is_none()
-    };
+    let empty_subvol =
+        |p: &Path| btrfs::is_subvolume(p) && std::fs::read_dir(p).unwrap().next().is_none();
 
     new_lane(&main, &work_dir, "lane1");
     let lane1 = lane("lane1");
@@ -170,7 +169,10 @@ fn build_folders_are_subvolumes_in_new_and_forked_lanes() {
     fork(&main, &work_dir, "lane1", "hot", false, true);
     let hot = lane("hot");
     assert!(btrfs::is_subvolume(&hot.join("build")));
-    assert_eq!(std::fs::read_to_string(hot.join("build/out.bin")).unwrap(), "object\n");
+    assert_eq!(
+        std::fs::read_to_string(hot.join("build/out.bin")).unwrap(),
+        "object\n"
+    );
     assert!(empty_subvol(&hot.join("out/bin")));
     fork(&main, &work_dir, "lane1", "hot2", true, true);
     assert!(lane("hot2").join("build/out.bin").is_file());

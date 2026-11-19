@@ -139,8 +139,8 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> Result<PathBuf, String> {
             PathBuf::from(name)
         };
         let a = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        let b = std::ffi::CString::new(candidate.as_os_str().as_bytes())
-            .map_err(|e| e.to_string())?;
+        let b =
+            std::ffi::CString::new(candidate.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         let rc = unsafe {
             libc::renameat2(
                 libc::AT_FDCWD,
@@ -216,11 +216,17 @@ pub fn prepare_new_lane(lane: &Path, rels: &[PathBuf], warm_from: Option<&Path>)
             if btrfs::is_subvolume(&from) {
                 match warm_copy(&from, lane, rel) {
                     Ok(true) => {
-                        notes.push(format!("build folder {}: snapshot of {}", rel.display(), from.display()));
+                        notes.push(format!(
+                            "build folder {}: snapshot of {}",
+                            rel.display(),
+                            from.display()
+                        ));
                         continue;
                     }
                     Ok(false) => {}
-                    Err(e) => notes.push(format!("build folder {}: no warm copy: {e}", rel.display())),
+                    Err(e) => {
+                        notes.push(format!("build folder {}: no warm copy: {e}", rel.display()))
+                    }
                 }
             } else if state(&path) != DirState::Full {
                 notes.push(format!(
@@ -249,7 +255,10 @@ pub fn prepare_new_lane(lane: &Path, rels: &[PathBuf], warm_from: Option<&Path>)
                 make_empty_subvolume(lane, rel)
             }),
             DirState::Other => {
-                notes.push(format!("build folder {} is not a folder; left alone", rel.display()));
+                notes.push(format!(
+                    "build folder {} is not a folder; left alone",
+                    rel.display()
+                ));
                 continue;
             }
             _ => make_empty_subvolume(lane, rel),
@@ -259,7 +268,10 @@ pub fn prepare_new_lane(lane: &Path, rels: &[PathBuf], warm_from: Option<&Path>)
         }
     }
     if trashed {
-        notes.push(format!("delete the old build output slowly with: {}", purge_hint(lane)));
+        notes.push(format!(
+            "delete the old build output slowly with: {}",
+            purge_hint(lane)
+        ));
     }
     notes
 }
@@ -345,8 +357,8 @@ pub fn processes_using(proc: &Path, paths: &[PathBuf]) -> Vec<String> {
 /// The jobd jobs, waiting or running, whose working directory is inside
 /// `lane`, from the JSON `job queue` prints. Each entry is `id (state)`.
 pub fn jobs_in_lane(queue_json: &str, lane: &Path) -> Result<Vec<String>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(queue_json).map_err(|e| format!("could not parse the job queue: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(queue_json)
+        .map_err(|e| format!("could not parse the job queue: {e}"))?;
     let jobs = value
         .get("jobs")
         .and_then(|j| j.as_array())
