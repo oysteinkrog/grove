@@ -588,15 +588,20 @@ fn an_unconverted_lane_is_still_snapped_with_its_build_output() {
     let trashed = build_dirs::move_to_trash(&lane, Path::new("rust/target"), "t").unwrap();
     build_dirs::make_empty_subvolume(&lane, Path::new("rust/target")).unwrap();
     std::fs::write(lane.join("rust/target/new"), "new build").unwrap();
+    // Not purged yet: the snap waits (snap.trash_wait_hours).
+    run_at(&args, &cx, t0 + time::Duration::hours(1)).unwrap();
+    assert_eq!(list_snaps(&work_dir, "lane").len(), 1);
+    // What lane-trash-purge does.
+    std::fs::remove_dir_all(&trashed).unwrap();
     run_at(&args, &cx, t0 + time::Duration::hours(1)).unwrap();
     let snaps = list_snaps(&work_dir, "lane");
     assert_eq!(snaps.len(), 2);
     let snap = &snaps[1].path;
     assert!(snap.join("work.txt").is_file());
     assert!(!snap.join("rust/target/new").exists());
-    // The trash folder is in the snap, but it held what earlier snaps held.
     assert!(
-        snap.join(".grove-trash")
+        !snap
+            .join(".grove-trash")
             .join(trashed.file_name().unwrap())
             .exists()
     );
