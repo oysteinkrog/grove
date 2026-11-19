@@ -8,8 +8,23 @@
 //!   changed since its last snap (the subvolume's `ctransid` moved; a git
 //!   status would miss ignored files and nested trees),
 //! - kept at `<work_dir>/.grove/snaps/<tag>/<UTC time>`,
-//! - pruned to the newest snap per hour for 24 hours and per day for 3 days,
-//!   and always the newest one of a lane that is still registered.
+//! - pruned to the newest snap per hour for 6 hours and per day for 3 days
+//!   (`snap.keep_hourly` and `snap.keep_daily` in `.grove/config.json`), and
+//!   always the newest one of a lane that is still registered.
+//!
+//! Build output stays out of the snaps: the folders named in the repo's
+//! `build_subvolumes` config are nested subvolumes (see
+//! [`crate::git::build_dirs`]). A run makes a missing or empty one a
+//! subvolume, under the lane lock. A lane where one is still a plain folder
+//! with files is not snapped (a warning says so) until
+//! `grove convert-build-dirs` has run on it.
+//!
+//! Free data space ("Free (estimated)" in `btrfs filesystem usage`) guards
+//! the disk. Below `snap.pause_below_gib` (120) no new snaps are taken.
+//! Below `snap.thin_below_gib` (80) old snaps are deleted in small batches,
+//! snaps that hold build output first, then the oldest, never the newest of
+//! a registered lane; free space is read again after each batch, and the
+//! thinning stops once it is back above the line.
 //!
 //! When a lane is no longer in the registry, its snaps are kept on that
 //! schedule (newest included) for a grace period, so a `grove done` by
@@ -33,14 +48,29 @@ use time::OffsetDateTime;
 use time::format_description::FormatItem;
 use time::macros::format_description;
 
+use crate::config::repo::SnapConfig;
 use crate::git::btrfs;
+use crate::git::build_dirs::{self, DirState};
 use crate::repo::RepoContext;
 
 const NAME_FORMAT: &[FormatItem<'static>] =
     format_description!("[year][month][day]T[hour][minute][second]Z");
 
-const KEEP_HOURLY: i64 = 24;
-const KEEP_DAILY: i64 = 3;
+/// How many hourly and daily snaps to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    pub hourly: u32,
+    pub daily: u32,
+}
+
+impl From<&SnapConfig> for Retention {
+    fn from(cfg: &SnapConfig) -> Self {
+        Self {
+            hourly: cfg.keep_hourly(),
+            daily: cfg.keep_daily(),
+        }
+    }
+}
 
 /// Environment variable with the grace period, in hours, before the snaps
 /// of a lane that left the registry are deleted.
@@ -98,9 +128,14 @@ pub fn list_snaps(work_dir: &Path, tag: &str) -> Vec<Snap> {
 }
 
 /// Which of `times` (oldest first) to keep at `now`: the newest per hour for
-/// the last 24 hours, the newest per day for the last 3 days, and the newest
-/// overall when `keep_newest`.
-pub fn retained(times: &[OffsetDateTime], now: OffsetDateTime, keep_newest: bool) -> Vec<bool> {
+/// the last `ret.hourly` hours, the newest per day for the last `ret.daily`
+/// days, and the newest overall when `keep_newest`.
+pub fn retained(
+    times: &[OffsetDateTime],
+    now: OffsetDateTime,
+    keep_newest: bool,
+    ret: Retention,
+) -> Vec<bool> {
     let mut keep = vec![false; times.len()];
     let mut seen_hours = std::collections::HashSet::new();
     let mut seen_days = std::collections::HashSet::new();
@@ -108,10 +143,10 @@ pub fn retained(times: &[OffsetDateTime], now: OffsetDateTime, keep_newest: bool
         let age = now - *t;
         let hour = t.unix_timestamp().div_euclid(3600);
         let day = t.unix_timestamp().div_euclid(86_400);
-        if age < time::Duration::hours(KEEP_HOURLY) && seen_hours.insert(hour) {
+        if age < time::Duration::hours(ret.hourly.into()) && seen_hours.insert(hour) {
             keep[i] = true;
         }
-        if age < time::Duration::days(KEEP_DAILY) && seen_days.insert(day) {
+        if age < time::Duration::days(ret.daily.into()) && seen_days.insert(day) {
             keep[i] = true;
         }
     }
@@ -155,16 +190,25 @@ fn run_with_grace(
     let work_dir = &cx.resolved.work_dir;
     let grove_dir = cx.grove_dir();
     let registry = load_registry(&grove_dir)?;
+    let (build, cfg) = crate::config::repo::lane_layout(work_dir).map_err(|e| anyhow!("{e}"))?;
+    let ret = Retention::from(&cfg);
     let mut failures = 0;
-    // Below the floor `grove new` uses, no new snaps: each pins the build
-    // output written since the last one. Pruning below still runs, which
-    // frees space.
-    let room = btrfs::check_headroom(work_dir);
+    // Below the floor `grove new` uses, or below the free data line, no new
+    // snaps: each pins the build output written since the last one. Pruning
+    // below still runs, which frees space.
+    let room = btrfs::check_headroom(work_dir).and_then(|()| {
+        let free = btrfs::headroom(work_dir).and_then(|h| h.free_estimated);
+        free_space_allows_snaps(free, &cfg)
+    });
     if let Err(e) = &room {
         eprintln!("warning: no snaps this run: {e}");
     }
     for (tag, project) in &registry.projects {
         if room.is_err() || !btrfs::is_subvolume(&project.path) {
+            continue;
+        }
+        if let Err(e) = ready_build_dirs(work_dir, tag, &project.path, &build, args.dry_run) {
+            eprintln!("warning: snap {tag} skipped: {e}");
             continue;
         }
         match snap_lane(work_dir, tag, &project.path, now, args.dry_run) {
@@ -185,14 +229,27 @@ fn run_with_grace(
         let tag = entry.file_name().to_string_lossy().into_owned();
         let result = if registry.projects.contains_key(&tag) {
             clear_gone_marker(work_dir, &tag, args.dry_run);
-            prune(work_dir, &tag, now, true, args.dry_run)
+            prune(work_dir, &tag, now, true, ret, args.dry_run)
         } else {
-            prune_gone(&grove_dir, work_dir, &tag, now, grace, args.dry_run)
+            prune_gone(&grove_dir, work_dir, &tag, now, grace, ret, args.dry_run)
         };
         if let Err(e) = result {
             failures += 1;
             eprintln!("prune {tag}: {e}");
         }
+    }
+    let thinned = thin(
+        work_dir,
+        &registry,
+        &build,
+        &cfg,
+        || btrfs::headroom(work_dir).and_then(|h| h.free_estimated),
+        std::thread::sleep,
+        args.dry_run,
+    );
+    if let Err(e) = thinned {
+        failures += 1;
+        eprintln!("thin: {e}");
     }
     if failures > 0 {
         bail!("{failures} lane(s) failed");
@@ -252,6 +309,7 @@ fn prune_gone(
     tag: &str,
     now: OffsetDateTime,
     grace: time::Duration,
+    ret: Retention,
     dry_run: bool,
 ) -> Result<()> {
     let since = match gone_since(work_dir, tag) {
@@ -270,7 +328,7 @@ fn prune_gone(
         }
     };
     if now - since < grace {
-        return prune(work_dir, tag, now, true, dry_run);
+        return prune(work_dir, tag, now, true, ret, dry_run);
     }
     let reason = format!(
         "lane {tag} gone since {}, grace {} h passed",
@@ -350,10 +408,17 @@ fn snap_lane(
     Ok(Some(dest))
 }
 
-fn prune(work_dir: &Path, tag: &str, now: OffsetDateTime, live: bool, dry_run: bool) -> Result<()> {
+fn prune(
+    work_dir: &Path,
+    tag: &str,
+    now: OffsetDateTime,
+    live: bool,
+    ret: Retention,
+    dry_run: bool,
+) -> Result<()> {
     let snaps = list_snaps(work_dir, tag);
     let times: Vec<_> = snaps.iter().map(|s| s.time).collect();
-    let keep = retained(&times, now, live);
+    let keep = retained(&times, now, live, ret);
     for (snap, keep) in snaps.iter().zip(keep) {
         if !keep {
             delete_snap(snap, tag, "past the hourly and daily schedule", dry_run)?;
@@ -382,6 +447,197 @@ fn delete_snap(snap: &Snap, tag: &str, reason: &str, dry_run: bool) -> Result<()
     drop(lock);
     println!("deleted {} ({reason})", snap.path.display());
     Ok(())
+}
+
+const GIB: u64 = 1 << 30;
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / GIB as f64
+}
+
+/// `Ok` when free data space allows new snaps: known, and at or above
+/// `snap.pause_below_gib`. Unknown free space takes no snaps either.
+pub fn free_space_allows_snaps(free: Option<u64>, cfg: &SnapConfig) -> Result<(), String> {
+    let line = cfg.pause_below_gib();
+    match free {
+        None => Err(
+            "could not read \"Free (estimated)\" from `btrfs filesystem usage -b`".to_string(),
+        ),
+        Some(f) if f < line.saturating_mul(GIB) => Err(format!(
+            "only {:.1} GiB free data space, below the {line} GiB line (snap.pause_below_gib)",
+            gib(f)
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Make sure the build folders of a lane stay out of its snap. A missing or
+/// empty one is made an empty subvolume (under the lane lock; when another
+/// grove command holds it, that waits for the next run, and the snap is
+/// taken anyway since there is nothing in it). `Err` when one is a plain
+/// folder with files: the snap would pin its build output.
+fn ready_build_dirs(
+    work_dir: &Path,
+    tag: &str,
+    lane: &Path,
+    build: &[PathBuf],
+    dry_run: bool,
+) -> Result<(), String> {
+    let mut fix = Vec::new();
+    for rel in build {
+        match build_dirs::state(&lane.join(rel)) {
+            DirState::Full => {
+                return Err(format!(
+                    "{} is a plain folder with files, so a snap would hold its build output; \
+                     run `grove convert-build-dirs {tag}` first",
+                    lane.join(rel).display()
+                ));
+            }
+            DirState::Missing | DirState::EmptyDir => fix.push(rel),
+            DirState::Subvolume | DirState::Other => {}
+        }
+    }
+    if fix.is_empty() {
+        return Ok(());
+    }
+    if dry_run {
+        for rel in fix {
+            println!("would make {} an empty subvolume", lane.join(rel).display());
+        }
+        return Ok(());
+    }
+    let Some(_lock) = build_dirs::try_lane_lock(work_dir, tag).map_err(|e| e.to_string())? else {
+        eprintln!("note: lane lock of {tag} is held; its build subvolumes wait for the next run");
+        return Ok(());
+    };
+    for rel in fix {
+        let path = lane.join(rel);
+        if build_dirs::state(&path) == DirState::EmptyDir {
+            let users = build_dirs::processes_using(Path::new("/proc"), std::slice::from_ref(&path));
+            if !users.is_empty() {
+                eprintln!(
+                    "note: {} is in use ({}); left for the next run",
+                    path.display(),
+                    users.join("; ")
+                );
+                continue;
+            }
+        }
+        match build_dirs::make_empty_subvolume(lane, rel) {
+            Ok(true) => println!("made {} an empty subvolume", path.display()),
+            Ok(false) => {}
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// A snap that thinning may delete.
+#[derive(Debug, Clone)]
+pub struct ThinCandidate {
+    pub tag: String,
+    pub snap: Snap,
+    /// The snap holds build output: a build folder in it is a plain folder
+    /// with files. These go first.
+    pub heavy: bool,
+}
+
+/// Every snap thinning may delete, in the order it deletes them: snaps
+/// with build output first, then the rest, oldest first within each. The
+/// newest snap of each registered lane is never a candidate.
+pub fn thin_candidates(
+    work_dir: &Path,
+    registry: &crate::registry::Registry,
+    build: &[PathBuf],
+) -> Vec<ThinCandidate> {
+    let root = work_dir.join(".grove").join("snaps");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let tag = entry.file_name().to_string_lossy().into_owned();
+        let mut snaps = list_snaps(work_dir, &tag);
+        if registry.projects.contains_key(&tag) {
+            snaps.pop();
+        }
+        for snap in snaps {
+            let heavy = build
+                .iter()
+                .any(|rel| build_dirs::state(&snap.path.join(rel)) == DirState::Full);
+            out.push(ThinCandidate {
+                tag: tag.clone(),
+                snap,
+                heavy,
+            });
+        }
+    }
+    out.sort_by_key(|c| (!c.heavy, c.snap.time));
+    out
+}
+
+/// Below `snap.thin_below_gib` of free data space, delete snaps in batches
+/// of `snap.thin_batch`, in [`thin_candidates`] order. After each batch,
+/// wait for quiet I/O and `snap.thin_pause_secs` (the btrfs cleaner frees
+/// the space after the delete returns), then read free space again. Stops
+/// once free space is back at or above the line, when no candidate is left,
+/// or after `snap.thin_max_batches` batches. Returns how many it deleted.
+pub fn thin(
+    work_dir: &Path,
+    registry: &crate::registry::Registry,
+    build: &[PathBuf],
+    cfg: &SnapConfig,
+    mut read_free: impl FnMut() -> Option<u64>,
+    mut sleep: impl FnMut(std::time::Duration),
+    dry_run: bool,
+) -> Result<usize> {
+    let line = cfg.thin_below_gib();
+    let mut deleted = 0;
+    for batch in 0..cfg.thin_max_batches() {
+        let Some(free) = read_free() else {
+            bail!("could not read free data space; no thinning");
+        };
+        if free >= line.saturating_mul(GIB) {
+            if deleted > 0 {
+                println!(
+                    "thinned {deleted} snap(s); {:.1} GiB free, at or above the {line} GiB line",
+                    gib(free)
+                );
+            }
+            return Ok(deleted);
+        }
+        let candidates = thin_candidates(work_dir, registry, build);
+        if candidates.is_empty() {
+            eprintln!(
+                "warning: {:.1} GiB free, below the {line} GiB line, and no snap left to thin",
+                gib(free)
+            );
+            return Ok(deleted);
+        }
+        let reason = format!("{:.1} GiB free, below the {line} GiB line", gib(free));
+        for c in candidates.iter().take(cfg.thin_batch()) {
+            delete_snap(&c.snap, &c.tag, &reason, dry_run)?;
+            deleted += 1;
+        }
+        if dry_run {
+            return Ok(deleted);
+        }
+        if batch + 1 < cfg.thin_max_batches() {
+            crate::machine_lock::wait_for_quiet_io(
+                crate::machine_lock::io_pressure,
+                &mut sleep,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(600),
+                |_, _| {},
+            );
+            sleep(std::time::Duration::from_secs(cfg.thin_pause_secs()));
+        }
+    }
+    eprintln!(
+        "note: thinned {deleted} snap(s) in {} batches, the most for one run",
+        cfg.thin_max_batches()
+    );
+    Ok(deleted)
 }
 
 /// Find the snap of `tag` named `name` (its UTC time, as `grove snap list`
@@ -503,6 +759,32 @@ pub fn run_restore(cx: &RepoContext, tag: &str, name: &str, file: Option<&Path>)
             eprintln!(
                 "warning: could not make {} a subvolume again: {e}",
                 scratch.display()
+            );
+        }
+    }
+    // Build folders: empty subvolumes again. An older snap may hold one as a
+    // plain folder with files; that output moves to the lane's trash folder.
+    if let Ok((build, _)) = crate::config::repo::lane_layout(work_dir) {
+        let stamp = build_dirs::stamp_now();
+        let mut trashed = false;
+        for rel in &build {
+            let made = match build_dirs::state(&lane.join(rel)) {
+                DirState::Full => build_dirs::move_to_trash(lane, rel, &stamp).and_then(|_| {
+                    trashed = true;
+                    build_dirs::make_empty_subvolume(lane, rel)
+                }),
+                DirState::Missing | DirState::EmptyDir => build_dirs::make_empty_subvolume(lane, rel),
+                _ => Ok(false),
+            };
+            if let Err(e) = made {
+                eprintln!("warning: build folder {}: {e}", rel.display());
+            }
+        }
+        if trashed {
+            println!(
+                "the snap's build output moved to the lane's trash folder; delete it slowly \
+                 with: {}",
+                build_dirs::purge_hint(lane)
             );
         }
     }

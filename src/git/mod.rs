@@ -1,5 +1,6 @@
 pub mod base;
 pub mod btrfs;
+pub mod build_dirs;
 pub mod gix_backend;
 pub mod shell_backend;
 pub mod snapshot;

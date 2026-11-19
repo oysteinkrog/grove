@@ -19,6 +19,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+const OLD: Retention = Retention {
+    hourly: 24,
+    daily: 3,
+};
+
 #[test]
 fn retention_keeps_hourly_daily_and_the_newest() {
     let now = datetime!(2026-11-10 12:30 UTC);
@@ -30,12 +35,23 @@ fn retention_keeps_hourly_daily_and_the_newest() {
         datetime!(2026-11-10 11:40 UTC),
         datetime!(2026-11-10 12:10 UTC),
     ];
-    let keep = retained(&times, now, true);
+    let keep = retained(&times, now, true, OLD);
     assert_eq!(keep, vec![false, false, true, false, true, true]);
     // An orphan's snaps all age out; a live lane keeps its newest.
     let late = datetime!(2026-12-01 00:00 UTC);
-    assert_eq!(retained(&times, late, false), vec![false; 6]);
-    assert!(*retained(&times, late, true).last().unwrap());
+    assert_eq!(retained(&times, late, false, OLD), vec![false; 6]);
+    assert!(*retained(&times, late, true, OLD).last().unwrap());
+}
+
+/// The schedule these tests were written for (24 hourly snaps), with the
+/// free-space lines off: the scratch filesystem's free space is whatever the
+/// machine has.
+fn old_schedule(grove_dir: &Path) {
+    std::fs::write(
+        grove_dir.join("config.json"),
+        r#"{"schema_version": 1, "snap": {"keep_hourly": 24, "pause_below_gib": 0, "thin_below_gib": 0}}"#,
+    )
+    .unwrap();
 }
 
 fn context(main: &Path, work_dir: &Path) -> RepoContext {
@@ -102,6 +118,7 @@ fn snap_skips_unchanged_lanes_restores_and_prunes() {
     );
     let grove_dir = work_dir.join(".grove");
     std::fs::create_dir_all(&grove_dir).unwrap();
+    old_schedule(&grove_dir);
     let project = Project {
         path: lane.clone(),
         branch: "lane".into(),
@@ -269,6 +286,7 @@ fn gone_lane_snaps_are_deleted_after_the_grace_period_only() {
     std::fs::create_dir_all(&main).unwrap();
     let grove_dir = work_dir.join(".grove");
     std::fs::create_dir_all(&grove_dir).unwrap();
+    old_schedule(&grove_dir);
     let src = work_dir.join("src");
     btrfs::create_subvolume(&src).unwrap();
     std::fs::write(src.join("work.txt"), "uncommitted\n").unwrap();
@@ -354,6 +372,7 @@ fn unreadable_or_missing_registry_deletes_nothing() {
     std::fs::create_dir_all(&main).unwrap();
     let grove_dir = work_dir.join(".grove");
     std::fs::create_dir_all(&grove_dir).unwrap();
+    old_schedule(&grove_dir);
     let snap = snaps_dir(&work_dir, "gone").join("20261001T000000Z");
     std::fs::create_dir_all(&snap).unwrap();
     let cx = context(&main, &work_dir);
@@ -384,4 +403,182 @@ fn grace_period_comes_from_the_environment() {
     assert_eq!(parse_grace(Some("-3")), time::Duration::hours(24));
     assert_eq!(parse_grace(Some("x")), time::Duration::hours(24));
     assert_eq!(parse_grace(None), time::Duration::hours(24));
+}
+
+#[test]
+fn free_space_lines() {
+    let cfg = SnapConfig::default();
+    let gib = 1u64 << 30;
+    assert!(free_space_allows_snaps(Some(120 * gib), &cfg).is_ok());
+    assert!(free_space_allows_snaps(Some(119 * gib), &cfg).is_err());
+    assert!(free_space_allows_snaps(None, &cfg).is_err());
+    let off = SnapConfig {
+        pause_below_gib: Some(0),
+        ..Default::default()
+    };
+    assert!(free_space_allows_snaps(Some(0), &off).is_ok());
+}
+
+#[test]
+fn default_retention_is_six_hourly_and_three_daily() {
+    let ret = Retention::from(&SnapConfig::default());
+    assert_eq!(ret, Retention { hourly: 6, daily: 3 });
+    let now = datetime!(2026-11-10 12:30 UTC);
+    let times: Vec<_> = (0..10)
+        .rev()
+        .map(|h| now - time::Duration::hours(h) - time::Duration::minutes(10))
+        .collect();
+    let keep = retained(&times, now, true, ret);
+    // The last 6 hours. All ten are on one day, whose newest is already kept.
+    assert_eq!(keep.iter().filter(|k| **k).count(), 6);
+    assert!(keep[4..].iter().all(|k| *k));
+}
+
+#[test]
+fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
+    let Some(tmp) = crate::git::btrfs::tests::btrfs_scratch() else {
+        return;
+    };
+    let work_dir = tmp.path().to_path_buf();
+    let grove_dir = work_dir.join(".grove");
+    std::fs::create_dir_all(&grove_dir).unwrap();
+    let clean = work_dir.join("clean");
+    btrfs::create_subvolume(&clean).unwrap();
+    let heavy = work_dir.join("heavy");
+    btrfs::create_subvolume(&heavy).unwrap();
+    std::fs::create_dir_all(heavy.join("rust/target")).unwrap();
+    std::fs::write(heavy.join("rust/target/lib.rlib"), "build").unwrap();
+    let live_dir = work_dir.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    Registry::insert_on_disk(&grove_dir, "live".into(), registered(&live_dir)).unwrap();
+    let registry = Registry::load(&grove_dir).unwrap();
+    let t = |h: i64| datetime!(2026-11-10 00:00 UTC) + time::Duration::hours(h);
+    let live_old = fake_snap(&work_dir, &clean, "live", t(0));
+    let live_heavy = fake_snap(&work_dir, &heavy, "live", t(5));
+    let live_newest = fake_snap(&work_dir, &heavy, "live", t(9));
+    let gone_old = fake_snap(&work_dir, &clean, "gone", t(1));
+    let gone_new = fake_snap(&work_dir, &clean, "gone", t(8));
+    let build = vec![PathBuf::from("rust/target")];
+
+    let order: Vec<_> = thin_candidates(&work_dir, &registry, &build)
+        .into_iter()
+        .map(|c| c.snap.path)
+        .collect();
+    assert_eq!(order, vec![live_heavy.clone(), live_old.clone(), gone_old.clone(), gone_new.clone()]);
+
+    let gib = 1u64 << 30;
+    let cfg = SnapConfig {
+        thin_below_gib: Some(80),
+        thin_batch: Some(2),
+        thin_pause_secs: Some(7),
+        ..Default::default()
+    };
+    // Dry run: one batch listed, nothing deleted.
+    let n = thin(&work_dir, &registry, &build, &cfg, || Some(10 * gib), |_| {}, true).unwrap();
+    assert_eq!(n, 2);
+    assert!(live_heavy.exists());
+
+    // Free space is low, then above the line after the first batch.
+    let mut reads = vec![Some(10 * gib), Some(81 * gib)].into_iter();
+    let mut slept = Vec::new();
+    let n = thin(
+        &work_dir,
+        &registry,
+        &build,
+        &cfg,
+        || reads.next().flatten(),
+        |d| slept.push(d),
+        false,
+    )
+    .unwrap();
+    assert_eq!(n, 2);
+    assert!(!live_heavy.exists() && !live_old.exists());
+    assert!(gone_old.exists() && gone_new.exists() && live_newest.exists());
+    assert_eq!(slept, vec![std::time::Duration::from_secs(7)]);
+
+    // Still low: everything but the newest of the registered lane goes.
+    let n = thin(&work_dir, &registry, &build, &cfg, || Some(gib), |_| {}, false).unwrap();
+    assert_eq!(n, 2);
+    assert!(!gone_old.exists() && !gone_new.exists());
+    assert!(live_newest.exists());
+    // Free space unknown: an error, nothing deleted.
+    assert!(thin(&work_dir, &registry, &build, &cfg, || None, |_| {}, false).is_err());
+    assert!(live_newest.exists());
+
+    for p in [&live_newest, &clean, &heavy] {
+        btrfs::delete_subvolume(p, &[]).unwrap();
+    }
+}
+
+#[test]
+fn a_lane_with_a_full_plain_build_folder_is_not_snapped() {
+    let Some(tmp) = crate::git::btrfs::tests::btrfs_scratch() else {
+        return;
+    };
+    let work_dir = tmp.path().to_path_buf();
+    let main = work_dir.join("master");
+    std::fs::create_dir_all(&main).unwrap();
+    let grove_dir = work_dir.join(".grove");
+    std::fs::create_dir_all(&grove_dir).unwrap();
+    std::fs::write(
+        grove_dir.join("config.json"),
+        r#"{"schema_version": 1, "build_subvolumes": ["rust/target", "artifacts"],
+            "snap": {"pause_below_gib": 0, "thin_below_gib": 0}}"#,
+    )
+    .unwrap();
+    let lane = work_dir.join("lane");
+    btrfs::create_subvolume(&lane).unwrap();
+    std::fs::write(lane.join("work.txt"), "wip").unwrap();
+    std::fs::create_dir_all(lane.join("rust/target")).unwrap();
+    std::fs::write(lane.join("rust/target/big"), "build output").unwrap();
+    std::fs::create_dir(lane.join("artifacts")).unwrap();
+    Registry::insert_on_disk(&grove_dir, "lane".into(), registered(&lane)).unwrap();
+    let cx = context(&main, &work_dir);
+    let args = SnapArgs { dry_run: false };
+    btrfs::TEST_FLOOR_GIB.with(|c| c.set(Some(0)));
+
+    let t0 = datetime!(2026-11-10 10:00 UTC);
+    run_at(&args, &cx, t0).unwrap();
+    assert!(list_snaps(&work_dir, "lane").is_empty());
+    // Nothing was changed in the skipped lane.
+    assert!(!btrfs::is_subvolume(&lane.join("artifacts")));
+
+    // Converted by hand (what `grove convert-build-dirs` does): the next run
+    // makes the empty folder a subvolume and snaps the lane without the
+    // build output.
+    let trashed = build_dirs::move_to_trash(&lane, Path::new("rust/target"), "t").unwrap();
+    build_dirs::make_empty_subvolume(&lane, Path::new("rust/target")).unwrap();
+    std::fs::write(lane.join("rust/target/new"), "new build").unwrap();
+    run_at(&args, &cx, t0 + time::Duration::hours(1)).unwrap();
+    let snaps = list_snaps(&work_dir, "lane");
+    assert_eq!(snaps.len(), 1);
+    assert!(btrfs::is_subvolume(&lane.join("artifacts")));
+    let snap = &snaps[0].path;
+    assert!(snap.join("work.txt").is_file());
+    assert!(!snap.join("rust/target/new").exists());
+    // The trash folder is in the snap, but it held what earlier snaps held.
+    assert!(snap.join(".grove-trash").join(trashed.file_name().unwrap()).exists());
+
+    // Restore recreates the build subvolumes empty.
+    let name = snap.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(lane.join(".git"), "gitdir: /x\n").unwrap();
+    // The snap needs the same .git as the lane: take a fresh one.
+    run_at(&args, &cx, t0 + time::Duration::hours(2)).unwrap();
+    let snaps = list_snaps(&work_dir, "lane");
+    let newest = snaps.last().unwrap().path.file_name().unwrap().to_string_lossy().into_owned();
+    assert_ne!(newest, name);
+    run_restore(&cx, "lane", &newest, None).unwrap();
+    assert!(btrfs::is_subvolume(&lane.join("rust/target")));
+    assert!(btrfs::is_subvolume(&lane.join("artifacts")));
+    assert!(!lane.join("rust/target/new").exists());
+    assert!(lane.join("work.txt").is_file());
+
+    for e in std::fs::read_dir(work_dir.join(".archive")).unwrap().flatten() {
+        let p = e.path();
+        btrfs::delete_subvolume(&p, &[p.join("rust/target"), p.join("artifacts")]).unwrap();
+    }
+    for s in list_snaps(&work_dir, "lane") {
+        btrfs::delete_subvolume(&s.path, &[]).unwrap();
+    }
+    btrfs::delete_subvolume(&lane, &[lane.join("rust/target"), lane.join("artifacts")]).unwrap();
 }
