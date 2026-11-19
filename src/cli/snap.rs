@@ -299,7 +299,13 @@ fn run_with_grace(
             paused.join(", ")
         );
     }
-    let mut sleep = std::thread::sleep;
+    // A dry run deletes nothing, so it has nothing to pace: no pauses.
+    let dry_run = args.dry_run;
+    let mut sleep = move |d: std::time::Duration| {
+        if !dry_run {
+            std::thread::sleep(d);
+        }
+    };
     let mut pacer = Pacer::new(&cfg, &mut sleep);
     let root = work_dir.join(".grove").join("snaps");
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
