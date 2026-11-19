@@ -741,3 +741,68 @@ fn under_the_pause_line_only_converted_lanes_are_snapped() {
     btrfs::delete_subvolume(&done, &[done.join("target")]).unwrap();
     btrfs::delete_subvolume(&plain, &[]).unwrap();
 }
+
+#[test]
+fn a_lane_with_unpurged_trash_waits_for_its_snap() {
+    let Some(tmp) = crate::git::btrfs::tests::btrfs_scratch() else {
+        return;
+    };
+    let work_dir = tmp.path().to_path_buf();
+    let main = work_dir.join("master");
+    std::fs::create_dir_all(&main).unwrap();
+    let grove_dir = work_dir.join(".grove");
+    std::fs::create_dir_all(&grove_dir).unwrap();
+    let write_cfg = |wait: u64| {
+        std::fs::write(
+            grove_dir.join("config.json"),
+            format!(
+                r#"{{"schema_version": 1, "build_subvolumes": ["target"],
+                    "snap": {{"pause_below_gib": 0, "stop_below_gib": 0, "thin_below_gib": 0,
+                    "trash_wait_hours": {wait}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg(6);
+    let lane = work_dir.join("lane");
+    btrfs::create_subvolume(&lane).unwrap();
+    std::fs::create_dir(lane.join("target")).unwrap();
+    std::fs::write(lane.join("target/o"), "old build").unwrap();
+    std::fs::write(lane.join("src.rs"), "code").unwrap();
+    // What convert-build-dirs does.
+    build_dirs::move_to_trash(&lane, Path::new("target"), "t").unwrap();
+    build_dirs::make_empty_subvolume(&lane, Path::new("target")).unwrap();
+    assert!(pending_trash(&lane).is_some());
+    Registry::insert_on_disk(&grove_dir, "lane".into(), registered(&lane)).unwrap();
+    let cx = context(&main, &work_dir);
+    let args = SnapArgs { dry_run: false };
+    btrfs::TEST_FLOOR_GIB.with(|c| c.set(Some(0)));
+    let t0 = datetime!(2026-11-10 10:00 UTC);
+
+    // Trash not purged yet: the snap waits.
+    run_at(&args, &cx, t0).unwrap();
+    assert!(list_snaps(&work_dir, "lane").is_empty());
+
+    // Past the wait (0 h here): snapped anyway, trash included.
+    write_cfg(0);
+    run_at(&args, &cx, t0 + time::Duration::hours(1)).unwrap();
+    assert_eq!(list_snaps(&work_dir, "lane").len(), 1);
+
+    // Purged: the trash folder holds only its .gitignore, no wait.
+    write_cfg(6);
+    let trash = lane.join(".grove-trash");
+    for e in std::fs::read_dir(&trash).unwrap().flatten() {
+        if e.file_name() != ".gitignore" {
+            std::fs::remove_dir_all(e.path()).unwrap();
+        }
+    }
+    assert!(pending_trash(&lane).is_none());
+    std::fs::write(lane.join("src.rs"), "code 2").unwrap();
+    run_at(&args, &cx, t0 + time::Duration::hours(2)).unwrap();
+    assert_eq!(list_snaps(&work_dir, "lane").len(), 2);
+
+    for s in list_snaps(&work_dir, "lane") {
+        btrfs::delete_subvolume(&s.path, &[]).unwrap();
+    }
+    btrfs::delete_subvolume(&lane, &[lane.join("target")]).unwrap();
+}

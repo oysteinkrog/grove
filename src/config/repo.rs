@@ -70,6 +70,12 @@ pub struct SnapConfig {
     /// Most batches in one run (default 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thin_max_batches: Option<usize>,
+    /// Hours a lane's snap waits while its `.grove-trash` holds old build
+    /// output that `lane-trash-purge` has not deleted yet (default 6). A
+    /// snap taken meanwhile would pin that output again; after this long the
+    /// lane is snapped anyway, with a warning, so it keeps its undo net.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_wait_hours: Option<u64>,
 }
 
 impl SnapConfig {
@@ -99,6 +105,9 @@ impl SnapConfig {
     }
     pub fn thin_max_batches(&self) -> usize {
         self.thin_max_batches.unwrap_or(10)
+    }
+    pub fn trash_wait_hours(&self) -> u64 {
+        self.trash_wait_hours.unwrap_or(6)
     }
 }
 

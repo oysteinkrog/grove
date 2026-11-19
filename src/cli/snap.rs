@@ -284,6 +284,27 @@ fn run_with_grace(
             paused.push(tag.as_str());
             continue;
         }
+        if let Some(since) = pending_trash(&project.path) {
+            let waited = std::time::SystemTime::now()
+                .duration_since(since)
+                .unwrap_or_default();
+            let limit = std::time::Duration::from_secs(cfg.trash_wait_hours() * 3600);
+            if waited < limit {
+                println!(
+                    "snap {tag} waits: its .grove-trash holds old build output not yet purged \
+                     ({} min); run {}",
+                    waited.as_secs() / 60,
+                    build_dirs::purge_hint(&project.path)
+                );
+                continue;
+            }
+            eprintln!(
+                "warning: {tag}'s .grove-trash has not been purged for {} h; snapped anyway, \
+                 and the snap holds it; run {}",
+                waited.as_secs() / 3600,
+                build_dirs::purge_hint(&project.path)
+            );
+        }
         match snap_lane(work_dir, tag, &project.path, now, args.dry_run) {
             Ok(Some(path)) => println!("snap {tag}: {}", path.display()),
             Ok(None) => {}
@@ -658,6 +679,25 @@ fn has_full(lane: &Path, build: &[PathBuf]) -> bool {
     build
         .iter()
         .any(|rel| build_dirs::state(&lane.join(rel)) == DirState::Full)
+}
+
+/// When the oldest entry in the lane's `.grove-trash` (other than its
+/// `.gitignore`) was put there, or `None` when the trash folder is empty or
+/// missing. A rename sets the moved entry's ctime, so ctime is the time it
+/// was trashed.
+pub fn pending_trash(lane: &Path) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = lane.join(crate::config::repo::TRASH_DIR);
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name() != ".gitignore")
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32)
+        })
+        .min()
 }
 
 /// A snap that thinning may delete.
