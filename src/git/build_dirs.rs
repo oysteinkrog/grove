@@ -82,7 +82,7 @@ pub fn make_empty_subvolume(lane: &Path, rel: &Path) -> Result<bool, String> {
 
 /// Refuse when a directory on the way to `lane/rel` is a symlink, which
 /// could lead outside the lane.
-fn no_symlinked_parents(lane: &Path, rel: &Path) -> Result<(), String> {
+pub fn no_symlinked_parents(lane: &Path, rel: &Path) -> Result<(), String> {
     let mut at = lane.to_path_buf();
     let parts: Vec<_> = rel.components().collect();
     for part in &parts[..parts.len().saturating_sub(1)] {
@@ -308,13 +308,13 @@ pub fn stamp_now() -> String {
 
 /// Processes that use something under one of `paths`: their working
 /// directory, root, executable, an open file or a mapped file. Each entry is
-/// `pid (name): what`. `proc` is `/proc` except in tests.
-pub fn processes_using(proc: &Path, paths: &[PathBuf]) -> Vec<String> {
+/// `pid (name): what`. `proc` is `/proc` except in tests. An error when
+/// `proc` cannot be read: no answer is not a "nobody".
+pub fn processes_using(proc: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String> {
     let inside = |p: &Path| paths.iter().any(|root| p.starts_with(root));
     let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(proc) else {
-        return found;
-    };
+    let entries =
+        std::fs::read_dir(proc).map_err(|e| format!("could not read {}: {e}", proc.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(pid) = name.parse::<u32>() else {
@@ -345,13 +345,24 @@ pub fn processes_using(proc: &Path, paths: &[PathBuf]) -> Vec<String> {
         if let Ok(maps) = std::fs::read_to_string(dir.join("maps"))
             && let Some(file) = maps
                 .lines()
-                .filter_map(|l| l.split_whitespace().nth(5))
+                .filter_map(maps_path)
                 .find(|f| f.starts_with('/') && inside(Path::new(f)))
         {
             hit(format!("mapped {file}"));
         }
     }
-    found
+    Ok(found)
+}
+
+/// The path field of a `/proc/<pid>/maps` line: everything after the fifth
+/// field, so a path with spaces stays whole. `None` for anonymous maps.
+fn maps_path(line: &str) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_start().split_once(char::is_whitespace)?.1;
+    }
+    let path = rest.trim();
+    (!path.is_empty()).then_some(path)
 }
 
 /// The jobd jobs, waiting or running, whose working directory is inside

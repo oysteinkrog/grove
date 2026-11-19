@@ -240,7 +240,7 @@ fn run_with_grace(
     }
     let thinned = thin(
         work_dir,
-        &registry,
+        &grove_dir,
         &build,
         &cfg,
         || btrfs::headroom(work_dir).and_then(|h| h.free_estimated),
@@ -508,13 +508,13 @@ fn ready_build_dirs(
     }
     let Some(_lock) = build_dirs::try_lane_lock(work_dir, tag).map_err(|e| e.to_string())? else {
         eprintln!("note: lane lock of {tag} is held; its build subvolumes wait for the next run");
-        return Ok(());
+        return still_clear(tag, lane, build);
     };
     for rel in fix {
         let path = lane.join(rel);
         if build_dirs::state(&path) == DirState::EmptyDir {
             let users =
-                build_dirs::processes_using(Path::new("/proc"), std::slice::from_ref(&path));
+                build_dirs::processes_using(Path::new("/proc"), std::slice::from_ref(&path))?;
             if !users.is_empty() {
                 eprintln!(
                     "note: {} is in use ({}); left for the next run",
@@ -530,7 +530,23 @@ fn ready_build_dirs(
             Err(e) => eprintln!("warning: {e}"),
         }
     }
-    Ok(())
+    still_clear(tag, lane, build)
+}
+
+/// Check again, just before the snap, that no build folder has filled up
+/// as a plain folder meanwhile (a build may have started in an empty one).
+fn still_clear(tag: &str, lane: &Path, build: &[PathBuf]) -> Result<(), String> {
+    match build
+        .iter()
+        .find(|rel| build_dirs::state(&lane.join(rel)) == DirState::Full)
+    {
+        Some(rel) => Err(format!(
+            "{} filled up as a plain folder before it could become a subvolume; \
+             run `grove convert-build-dirs {tag}`",
+            lane.join(rel).display()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// A snap that thinning may delete.
@@ -539,7 +555,8 @@ pub struct ThinCandidate {
     pub tag: String,
     pub snap: Snap,
     /// The snap holds build output: a build folder in it is a plain folder
-    /// with files. These go first.
+    /// with files, or its `.grove-trash` holds old build output. These go
+    /// first.
     pub heavy: bool,
 }
 
@@ -563,9 +580,12 @@ pub fn thin_candidates(
             snaps.pop();
         }
         for snap in snaps {
+            let trash = snap.path.join(crate::config::repo::TRASH_DIR);
             let heavy = build
                 .iter()
-                .any(|rel| build_dirs::state(&snap.path.join(rel)) == DirState::Full);
+                .any(|rel| build_dirs::state(&snap.path.join(rel)) == DirState::Full)
+                || std::fs::read_dir(&trash)
+                    .is_ok_and(|d| d.flatten().any(|e| e.file_name() != ".gitignore"));
             out.push(ThinCandidate {
                 tag: tag.clone(),
                 snap,
@@ -585,7 +605,7 @@ pub fn thin_candidates(
 /// or after `snap.thin_max_batches` batches. Returns how many it deleted.
 pub fn thin(
     work_dir: &Path,
-    registry: &crate::registry::Registry,
+    grove_dir: &Path,
     build: &[PathBuf],
     cfg: &SnapConfig,
     mut read_free: impl FnMut() -> Option<u64>,
@@ -607,7 +627,10 @@ pub fn thin(
             }
             return Ok(deleted);
         }
-        let candidates = thin_candidates(work_dir, registry, build);
+        // Read the registry again for each batch: a lane registered during
+        // the pause keeps its newest snap.
+        let registry = load_registry(grove_dir)?;
+        let candidates = thin_candidates(work_dir, &registry, build);
         if candidates.is_empty() {
             eprintln!(
                 "warning: {:.1} GiB free, below the {line} GiB line, and no snap left to thin",

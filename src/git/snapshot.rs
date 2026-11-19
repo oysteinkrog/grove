@@ -676,7 +676,14 @@ impl ShellBackend {
             return Ok(false);
         }
         let mut nested = self.check_subvolume_lane(repo_path, path, force)?;
-        nested.extend(build.iter().map(|rel| path.join(rel)));
+        // Never a build path behind a symlinked parent: it could lead into
+        // another lane and delete that lane's build subvolume.
+        nested.extend(
+            build
+                .iter()
+                .filter(|rel| crate::git::build_dirs::no_symlinked_parents(path, rel).is_ok())
+                .map(|rel| path.join(rel)),
+        );
         btrfs::delete_subvolume(path, &nested).map_err(|e| e.to_string())?;
         // The directory is gone: this removes only its admin directory.
         self.run(

@@ -38,19 +38,25 @@ fn processes_using_reads_cwd_fds_and_maps() {
     let c = mk("12", "test");
     std::fs::write(
         c.join("maps"),
-        "55d0-55e0 r-xp 00000000 00:2a 123 /w/lane/rust/target/debug/deps/t-1\n",
+        "55d0-55e0 r-xp 00000000 00:2a 123                 /w/lane/rust/target/debug/deps/t 1\n\
+         7f00-7f10 rw-p 00000000 00:00 0 \n",
     )
     .unwrap();
     let d = mk("13", "fish");
     std::os::unix::fs::symlink("/w/lane", d.join("cwd")).unwrap();
     mk("self", "x");
 
-    let mut got = processes_using(proc, &[PathBuf::from("/w/lane/rust/target")]);
+    let mut got = processes_using(proc, &[PathBuf::from("/w/lane/rust/target")]).unwrap();
     got.sort();
     assert_eq!(got.len(), 3, "{got:?}");
     assert!(got[0].starts_with("10 (cargo): cwd"));
     assert!(got[1].starts_with("11 (rustc): open"));
-    assert!(got[2].starts_with("12 (test): mapped"));
+    assert_eq!(
+        got[2],
+        "12 (test): mapped /w/lane/rust/target/debug/deps/t 1"
+    );
+    // A /proc that cannot be read is an error, never "nobody".
+    assert!(processes_using(&proc.join("missing"), &[PathBuf::from("/w")]).is_err());
 }
 
 #[test]

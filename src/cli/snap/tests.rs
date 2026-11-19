@@ -490,7 +490,7 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
     // Dry run: one batch listed, nothing deleted.
     let n = thin(
         &work_dir,
-        &registry,
+        &grove_dir,
         &build,
         &cfg,
         || Some(10 * gib),
@@ -506,7 +506,7 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
     let mut slept = Vec::new();
     let n = thin(
         &work_dir,
-        &registry,
+        &grove_dir,
         &build,
         &cfg,
         || reads.next().flatten(),
@@ -522,7 +522,7 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
     // Still low: everything but the newest of the registered lane goes.
     let n = thin(
         &work_dir,
-        &registry,
+        &grove_dir,
         &build,
         &cfg,
         || Some(gib),
@@ -534,7 +534,7 @@ fn thinning_takes_build_heavy_then_oldest_and_stops_above_the_line() {
     assert!(!gone_old.exists() && !gone_new.exists());
     assert!(live_newest.exists());
     // Free space unknown: an error, nothing deleted.
-    assert!(thin(&work_dir, &registry, &build, &cfg, || None, |_| {}, false).is_err());
+    assert!(thin(&work_dir, &grove_dir, &build, &cfg, || None, |_| {}, false).is_err());
     assert!(live_newest.exists());
 
     for p in [&live_newest, &clean, &heavy] {

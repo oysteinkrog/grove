@@ -70,6 +70,19 @@ pub fn run_with(
         );
     }
 
+    // Both locks first, so the plan below cannot be stale: another
+    // conversion of this lane may just have finished.
+    let lane_lock = if args.dry_run {
+        None
+    } else {
+        let Some(lock) = build_dirs::try_lane_lock(work_dir, tag)? else {
+            bail!("another grove command holds the lane lock of '{tag}'; try again later");
+        };
+        let machine = crate::machine_lock::MachineLock::acquire("convert", tag)
+            .map_err(|e| anyhow!("{e}"))?;
+        Some((lock, machine))
+    };
+
     let mut todo: Vec<(&PathBuf, DirState)> = Vec::new();
     for rel in &build {
         match build_dirs::state(&lane.join(rel)) {
@@ -97,9 +110,6 @@ pub fn run_with(
         return Ok(());
     }
 
-    let Some(_lane_lock) = build_dirs::try_lane_lock(work_dir, tag)? else {
-        bail!("another grove command holds the lane lock of '{tag}'; try again later");
-    };
     if !args.skip_job_check {
         let text = queue()
             .map_err(|e| anyhow!("{e}; pass --skip-job-check if this machine has no jobd"))?;
@@ -112,22 +122,13 @@ pub fn run_with(
         }
     }
     let paths: Vec<PathBuf> = todo.iter().map(|(rel, _)| lane.join(rel)).collect();
-    let check_users = || {
-        let users = build_dirs::processes_using(proc, &paths);
-        if users.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "processes use the build folders of '{tag}':\n  {}\nconvert it when they are done",
-                users.join("\n  ")
-            ))
-        }
-    };
-    check_users()?;
-    let _machine =
-        crate::machine_lock::MachineLock::acquire("convert", tag).map_err(|e| anyhow!("{e}"))?;
-    // Waiting for the machine lock may have taken a while.
-    check_users()?;
+    let users = build_dirs::processes_using(proc, &paths).map_err(|e| anyhow!("{e}"))?;
+    if !users.is_empty() {
+        bail!(
+            "processes use the build folders of '{tag}':\n  {}\nconvert it when they are done",
+            users.join("\n  ")
+        );
+    }
 
     let stamp = build_dirs::stamp_now();
     let mut trashed = false;
@@ -147,6 +148,7 @@ pub fn run_with(
             build_dirs::purge_hint(&lane)
         );
     }
+    drop(lane_lock);
     Ok(())
 }
 
