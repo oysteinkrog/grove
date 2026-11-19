@@ -80,6 +80,7 @@ pub fn run(args: &NewArgs, cx: &RepoContext) -> Result<()> {
             &branch,
             &base_ref,
             Some(prepared.lock),
+            None,
         )?;
         reflinked = made.is_some();
         how = made.unwrap_or(how);
@@ -156,6 +157,7 @@ pub(crate) fn add_from_source(
     branch: &str,
     start: &str,
     source_lock: Option<std::fs::File>,
+    warm_from: Option<&Path>,
 ) -> Result<Option<&'static str>> {
     use crate::git::snapshot::{Checkout, snapshot_enabled, staging_dir};
     match backend.snapshot_probe(source, target) {
@@ -169,6 +171,15 @@ pub(crate) fn add_from_source(
                 probe,
                 source_lock,
             )?;
+            // The lane is not registered yet, so nothing else uses it.
+            match crate::config::repo::lane_layout(&cx.resolved.work_dir) {
+                Ok((build, _)) => {
+                    for note in crate::git::build_dirs::prepare_new_lane(target, &build, warm_from) {
+                        println!("  {note}");
+                    }
+                }
+                Err(e) => eprintln!("warning: build subvolumes not made: {e}"),
+            }
             return Ok(Some("snapshot"));
         }
         Err(why) if snapshot_enabled() => {

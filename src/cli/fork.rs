@@ -22,6 +22,9 @@ pub struct ForkArgs {
     /// before. Off by default: on a large lane that copy creates about a
     /// million filesystem entries, and several at once froze the desktop.
     pub copy_source: bool,
+    /// Give the fork a snapshot of each build subvolume of the source lane
+    /// (warm build). Off by default: the fork's build folders start empty.
+    pub warm: bool,
 }
 
 pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
@@ -80,6 +83,7 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     let mut copied_from = None;
     let mut reflinked = false;
     let mut how = "reflink";
+    let warm_from = args.warm.then_some(source_project.path.as_path());
     let made = if args.copy_source {
         copied_from = Some(source_project.path.clone());
         // A source lane that is a subvolume is snapshotted, build output and
@@ -92,6 +96,7 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
             &new_branch,
             &start_point,
             None,
+            warm_from,
         )?
     } else if let Some(prepared) = prepare_base_for(&backend, cx, &source_base, target_dir) {
         let base_dir = prepared.path.clone();
@@ -104,6 +109,7 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
             &new_branch,
             &start_point,
             Some(prepared.lock),
+            warm_from,
         )?
     } else {
         None
@@ -111,6 +117,9 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     if let Some(kind) = made {
         reflinked = true;
         how = kind;
+    }
+    if args.warm && how != "snapshot" {
+        eprintln!("note: --warm applies to snapshot lanes only; this fork starts with a cold build");
     }
     if !reflinked {
         // A plain checkout writes every tracked file: serialize it too.
@@ -166,8 +175,10 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     if let (true, Some(source)) = (reflinked, &copied_from) {
         println!("  Copy:          {how} of {}", source.display());
     }
-    if !args.copy_source {
-        println!("  Build output:  none copied (use --copy-source to copy the source lane)");
+    if args.warm {
+        println!("  Build output:  snapshot of the source's build subvolumes (--warm)");
+    } else if !args.copy_source {
+        println!("  Build output:  none copied (use --warm to take the source's build output)");
     }
     if let Some(expires_at) = expires_at {
         println!(

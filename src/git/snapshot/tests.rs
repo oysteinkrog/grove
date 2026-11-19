@@ -368,7 +368,7 @@ fn git_worktree_remove_deletes_a_subvolume_lane() {
     let backend = ShellBackend::new();
     assert!(
         !backend
-            .remove_subvolume_lane(&f.main, &lane, false)
+            .remove_subvolume_lane(&f.main, &lane, false, &[])
             .unwrap()
     );
     btrfs::TEST_RM_ALLOWED.with(|c| c.set(None));
@@ -403,19 +403,19 @@ fn fast_delete_removes_the_lane_and_only_its_registration() {
     std::fs::write(lane.join("a.txt"), "edit\n").unwrap();
     assert!(
         backend
-            .remove_subvolume_lane(&f.main, &lane, false)
+            .remove_subvolume_lane(&f.main, &lane, false, &[])
             .is_err()
     );
     git(&lane, &["checkout", "--", "a.txt"]);
     std::fs::write(lane.join("new.txt"), "x").unwrap();
     assert!(
         backend
-            .remove_subvolume_lane(&f.main, &lane, false)
+            .remove_subvolume_lane(&f.main, &lane, false, &[])
             .is_err()
     );
     std::fs::remove_file(lane.join("new.txt")).unwrap();
     git(&f.main, &["worktree", "lock", lane.to_str().unwrap()]);
-    assert!(backend.remove_subvolume_lane(&f.main, &lane, true).is_err());
+    assert!(backend.remove_subvolume_lane(&f.main, &lane, true, &[]).is_err());
     git(&f.main, &["worktree", "unlock", lane.to_str().unwrap()]);
     assert!(lane.join("a.txt").exists());
 
@@ -423,10 +423,10 @@ fn fast_delete_removes_the_lane_and_only_its_registration() {
     btrfs::create_subvolume(&lane.join(".scratch").join("inner")).unwrap();
     assert!(
         backend
-            .remove_subvolume_lane(&f.main, &lane, false)
+            .remove_subvolume_lane(&f.main, &lane, false, &[])
             .is_err()
     );
-    assert!(backend.remove_subvolume_lane(&f.main, &lane, true).unwrap());
+    assert!(backend.remove_subvolume_lane(&f.main, &lane, true, &[]).unwrap());
     assert!(!lane.exists());
     let list = git(&f.main, &["worktree", "list", "--porcelain"]);
     assert!(!list.contains(lane.to_str().unwrap()), "{list}");
@@ -437,7 +437,7 @@ fn fast_delete_removes_the_lane_and_only_its_registration() {
     // The plain clean case, no force.
     assert!(
         backend
-            .remove_subvolume_lane(&f.main, &other, false)
+            .remove_subvolume_lane(&f.main, &other, false, &[])
             .unwrap()
     );
     assert!(!other.exists());

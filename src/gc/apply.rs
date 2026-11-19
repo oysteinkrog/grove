@@ -272,7 +272,15 @@ fn remove_worktree_dir(layout: &Layout, path: &Path) -> Result<(), String> {
 
     if is_linked_worktree {
         // The guards already ran; this repeats git's own checks.
-        if crate::git::ShellBackend::new().remove_subvolume_lane(&layout.main_repo, path, false)? {
+        let build = crate::config::repo::lane_layout(&layout.work_dir)
+            .map(|(build, _)| build)
+            .unwrap_or_default();
+        if crate::git::ShellBackend::new().remove_subvolume_lane(
+            &layout.main_repo,
+            path,
+            false,
+            &build,
+        )? {
             return Ok(());
         }
         return exec::git(

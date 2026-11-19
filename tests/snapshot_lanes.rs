@@ -93,6 +93,7 @@ fn fork(main: &Path, work_dir: &Path, src: &str, tag: &str, copy_source: bool) {
             ephemeral: true,
             ttl: None,
             copy_source,
+            warm: false,
         },
         &context(main, work_dir),
     )

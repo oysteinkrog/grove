@@ -644,11 +644,17 @@ impl ShellBackend {
     /// locked lane is refused, and without `force` so is a lane with
     /// modified or untracked files, or with anything in its nested
     /// `.scratch` subvolume.
+    ///
+    /// `build` lists the lane's build folders (relative paths, from the
+    /// repo's `build_subvolumes` config). Those that are subvolumes are
+    /// deleted as subvolumes before the lane, so the whole delete stays on
+    /// the fast path and never goes file by file.
     pub fn remove_subvolume_lane(
         &self,
         repo_path: &Path,
         path: &Path,
         force: bool,
+        build: &[PathBuf],
     ) -> Result<bool, String> {
         if !btrfs::is_subvolume(path) {
             return Ok(false);
@@ -669,7 +675,8 @@ impl ShellBackend {
         if has_submodules(path) {
             return Ok(false);
         }
-        let nested = self.check_subvolume_lane(repo_path, path, force)?;
+        let mut nested = self.check_subvolume_lane(repo_path, path, force)?;
+        nested.extend(build.iter().map(|rel| path.join(rel)));
         btrfs::delete_subvolume(path, &nested).map_err(|e| e.to_string())?;
         // The directory is gone: this removes only its admin directory.
         self.run(

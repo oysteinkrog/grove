@@ -128,8 +128,15 @@ pub fn run(args: &DoneArgs, cx: &RepoContext) -> Result<()> {
 
     // A lane that is a btrfs subvolume goes at once where the mount allows
     // it; anything else, file by file as before.
+    let build = crate::config::repo::lane_layout(&cx.resolved.work_dir).map_or_else(
+        |e| {
+            eprintln!("warning: build_subvolumes ignored: {e}");
+            Vec::new()
+        },
+        |(build, _)| build,
+    );
     let fast = backend
-        .remove_subvolume_lane(&cx.resolved.main_repo, &worktree_path, args.force)
+        .remove_subvolume_lane(&cx.resolved.main_repo, &worktree_path, args.force, &build)
         .map_err(|e| GroveError::GitCommandFailed {
             cmd: format!("remove subvolume lane {}", worktree_path.display()),
             stderr: e,

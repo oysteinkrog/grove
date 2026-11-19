@@ -130,6 +130,7 @@ fn dispatch(cli: Cli, config_dir: &std::path::Path) -> anyhow::Result<()> {
             ephemeral,
             ttl,
             copy_source,
+            warm,
         } => {
             let args = grove::cli::fork::ForkArgs {
                 positionals,
@@ -139,6 +140,7 @@ fn dispatch(cli: Cli, config_dir: &std::path::Path) -> anyhow::Result<()> {
                 ephemeral,
                 ttl,
                 copy_source,
+                warm,
             };
             grove::cli::fork::run(&args, &cx).map_err(Into::into)
         }
@@ -205,6 +207,19 @@ fn dispatch(cli: Cli, config_dir: &std::path::Path) -> anyhow::Result<()> {
                 grove::cli::snap::run_restore(&cx, &tag, &snap, file.as_deref())
             }
         },
+
+        Command::ConvertBuildDirs {
+            tag,
+            dry_run,
+            skip_job_check,
+        } => grove::cli::convert::run(
+            &grove::cli::convert::ConvertArgs {
+                tag,
+                dry_run,
+                skip_job_check,
+            },
+            &cx,
+        ),
 
         Command::Freeze { tag } => {
             let args = grove::cli::freeze::FreezeArgs { tag: Some(tag) };

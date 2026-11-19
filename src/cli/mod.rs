@@ -1,6 +1,7 @@
 pub mod adopt;
 pub mod cd;
 pub mod completions;
+pub mod convert;
 pub mod done;
 pub mod fork;
 pub mod freeze;
@@ -106,6 +107,11 @@ pub enum Command {
         /// clean base. Slow on large lanes and heavy on the filesystem.
         #[arg(long)]
         copy_source: bool,
+        /// Start with the source lane's build output: a snapshot of each of
+        /// its build subvolumes (`build_subvolumes` in .grove/config.json).
+        /// Without it the fork's build folders start empty.
+        #[arg(long)]
+        warm: bool,
     },
     /// List all projects
     List {
@@ -157,6 +163,17 @@ pub enum Command {
         /// Print what would be snapped and deleted, change nothing
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Make one lane's build folders nested subvolumes, so its snaps leave
+    /// build output out. Old build output moves to the lane's .grove-trash.
+    ConvertBuildDirs {
+        tag: String,
+        /// Print what would change, change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask jobd for jobs in the lane (machines without jobd)
+        #[arg(long)]
+        skip_job_check: bool,
     },
     /// Exclude a project from grove launch
     Freeze { tag: String },

@@ -222,6 +222,7 @@ fn fork_two_positionals_explicit_source() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
 
     run(&args, &cx).expect("fork should succeed with 2 positionals");
@@ -289,6 +290,7 @@ fn fork_one_positional_infers_source_from_cwd() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
 
     let result = run(&args, &cx);
@@ -338,6 +340,7 @@ fn fork_one_positional_cwd_outside_project_errors() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
 
     let result = run(&args, &cx);
@@ -380,6 +383,7 @@ fn fork_three_positionals_returns_error() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
 
     let err = run(&args, &cx).unwrap_err();
@@ -432,6 +436,7 @@ fn fork_ephemeral_lands_under_scratch_with_expiry() {
         ephemeral: true,
         ttl: Some("2w".to_string()),
         copy_source: false,
+        warm: false,
     };
 
     run(&args, &cx).expect("fork --ephemeral should succeed");
@@ -548,6 +553,7 @@ fn fork_from_base_has_source_head_and_no_local_files() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
     run(&args, &cx).expect("fork from base should succeed");
 
@@ -607,6 +613,7 @@ fn fork_copy_source_keeps_build_output() {
         ephemeral: false,
         ttl: None,
         copy_source: true,
+        warm: false,
     };
     run(&args, &cx).expect("fork --copy-source should succeed");
 
@@ -662,6 +669,7 @@ fn fork_starts_at_the_source_checkout_not_the_registered_branch() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
     run(&args, &cx).expect("fork should succeed");
     let target = work_dir.path().join("moved");
@@ -703,6 +711,7 @@ fn fork_of_a_lane_on_its_branch_inherits_the_upstream() {
         ephemeral: false,
         ttl: None,
         copy_source: false,
+        warm: false,
     };
     run(&args, &cx).expect("fork should succeed");
     let target = work_dir.path().join("child");
