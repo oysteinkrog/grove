@@ -532,13 +532,22 @@ mod tests {
         assert_eq!(git(&target, &["status", "--porcelain", "--ignored"]), "");
         assert!(!target.join("local.db").exists());
 
-        // An ignored file in the base makes it unusable until removed.
+        // An ignored file in the base is removed and the base is used.
         std::fs::write(base.join("junk.db"), "x\n").unwrap();
+        let prepared = backend
+            .prepare_base(&main, &work_dir, &scratch, "main")
+            .expect("an ignored file must not stop the base");
+        assert!(!base.join("junk.db").exists());
+        drop(prepared);
+
+        // An untracked file makes it unusable until removed, and is kept.
+        std::fs::write(base.join("notes.txt"), "x\n").unwrap();
         assert!(
             backend
                 .prepare_base(&main, &work_dir, &scratch, "main")
                 .is_none()
         );
+        assert!(base.join("notes.txt").exists());
     }
 
     #[test]
