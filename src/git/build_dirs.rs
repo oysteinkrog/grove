@@ -287,24 +287,25 @@ pub fn stash_warm(source: &Path, rels: &[PathBuf], staging: &Path) -> Result<Pat
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     sweep_warm_stashes(staging, rels);
     std::fs::create_dir_all(staging).map_err(|e| format!("mkdir {}: {e}", staging.display()))?;
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = staging.join(format!("warm-{}-{n}", std::process::id()));
-    // create_dir, not create_dir_all: fails rather than share a folder.
-    std::fs::create_dir(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    // create_dir, not create_dir_all: never share a folder. A name left by
+    // a dead run whose pid came back is skipped.
+    let dir = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = staging.join(format!("warm-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => continue,
+            Err(e) => return Err(format!("mkdir {}: {e}", dir.display())),
+        }
+    };
     // A build running in the source can leave its output half written or
     // newer than the sources the fork gets. Builds here run through jobd, so
-    // a job waiting or running in the source lane means the fork starts
-    // cold. When the queue cannot be read, the copy goes ahead with a note.
-    match read_job_queue().and_then(|q| jobs_in_lane(&q, source)) {
-        Ok(jobs) if jobs.is_empty() => {}
-        Ok(jobs) => {
-            drop_warm_stash(&dir, rels);
-            return Err(format!(
-                "a build job is queued or running in the source ({}); the fork starts cold",
-                jobs.into_iter().take(3).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        Err(e) => eprintln!("note: could not check the job queue ({e}); copying anyway"),
+    // the queue is read before and after the snapshots: a job queued or
+    // running in the source lane at either read, or a queue grove cannot
+    // read, means the fork starts cold.
+    if let Err(e) = no_jobs_in(source) {
+        drop_warm_stash(&dir, rels);
+        return Err(e);
     }
     for rel in rels {
         let from = source.join(rel);
@@ -322,7 +323,27 @@ pub fn stash_warm(source: &Path, rels: &[PathBuf], staging: &Path) -> Result<Pat
             return Err(format!("snapshot {}: {e}", from.display()));
         }
     }
+    if let Err(e) = no_jobs_in(source) {
+        drop_warm_stash(&dir, rels);
+        return Err(e);
+    }
     Ok(dir)
+}
+
+/// `Ok` when jobd has no job queued or running in `lane`; an error that
+/// says why the fork starts cold otherwise, or when the queue is unreadable.
+fn no_jobs_in(lane: &Path) -> Result<(), String> {
+    let jobs = read_job_queue()
+        .and_then(|q| jobs_in_lane(&q, lane))
+        .map_err(|e| format!("could not check the job queue ({e}); the fork starts cold"))?;
+    if jobs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a build job is queued or running in the source ({}); the fork starts cold",
+            jobs.into_iter().take(3).collect::<Vec<_>>().join(", ")
+        ))
+    }
 }
 
 /// Delete a folder made by [`stash_warm`]: its snapshots, then the folder.

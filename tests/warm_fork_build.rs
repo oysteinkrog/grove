@@ -79,8 +79,12 @@ fn context(main: &Path, work_dir: &Path) -> RepoContext {
 fn cargo_build(dir: &Path, cargo_home: &Path) -> (f64, Vec<String>) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let start = Instant::now();
+    let target_dir = format!(
+        "build.target-dir={:?}",
+        dir.join("target").display().to_string()
+    );
     let out = Command::new(cargo)
-        .args(["build", "--offline"])
+        .args(["build", "--offline", "--config", &target_dir])
         .current_dir(dir)
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
@@ -122,6 +126,7 @@ fn a_warm_fork_rebuilds_nothing() {
     unsafe {
         std::env::set_var(grove::git::snapshot::SNAPSHOT_ENV, "1");
         std::env::set_var("GROVE_EVENT_LOG", &event_log);
+        std::env::set_var("GROVE_JOB_QUEUE_CMD", r#"echo {"jobs":[]}"#);
     }
     grove::events::enable();
     let bare = tmp.path().join("bare.git");
@@ -184,6 +189,7 @@ fn a_warm_fork_rebuilds_nothing() {
     assert_eq!(compiled.len(), 1, "{compiled:?}");
     eprintln!("source lane cold build: {cold:.2} s");
     std::fs::write(src.join(".env"), "SECRET=local\n").unwrap();
+    std::fs::write(src.join("notes.txt"), "untracked\n").unwrap();
 
     // The base moves on: master changes a source file the lane still has
     // at its old content.
@@ -216,6 +222,10 @@ fn a_warm_fork_rebuilds_nothing() {
         !hot.join(".env").exists(),
         "--warm copies build output only, not the source's other ignored files"
     );
+    assert!(
+        !hot.join("notes.txt").exists(),
+        "untracked files stay behind"
+    );
     // The output is really in the fork's own target, not in a shared cache.
     assert!(btrfs::is_subvolume(&hot.join("target")));
     assert!(hot.join("target/debug/libwarmcrate.rlib").is_file());
@@ -233,6 +243,30 @@ fn a_warm_fork_rebuilds_nothing() {
     assert_eq!(event["op"], "fork");
     assert_eq!(event["copy"], "snapshot");
     assert!(event.get("fallback").is_none());
+
+    // When grove cannot tell whether a build runs in the source, the fork
+    // starts cold: an empty target subvolume.
+    // SAFETY: the only test in this binary; no other thread reads it now.
+    unsafe { std::env::set_var("GROVE_JOB_QUEUE_CMD", "false") };
+    grove::cli::fork::run(
+        &grove::cli::fork::ForkArgs {
+            positionals: vec!["src".to_string(), "unsure".to_string()],
+            issue: None,
+            branch: None,
+            no_fetch: true,
+            ephemeral: true,
+            ttl: None,
+            copy_source: false,
+            warm: true,
+        },
+        &context(&main, &work_dir),
+    )
+    .unwrap();
+    let unsure = lane("unsure").join("target");
+    assert!(btrfs::is_subvolume(&unsure));
+    assert!(std::fs::read_dir(&unsure).unwrap().next().is_none());
+    // SAFETY: as above.
+    unsafe { std::env::set_var("GROVE_JOB_QUEUE_CMD", r#"echo {"jobs":[]}"#) };
 
     // A base grove cannot use: the lane falls back, and its event says why.
     let base = grove::git::base::base_path(&work_dir);

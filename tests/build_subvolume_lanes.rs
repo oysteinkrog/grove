@@ -114,7 +114,10 @@ fn build_folders_are_subvolumes_in_new_and_forked_lanes() {
         return;
     }
     // SAFETY: the only test in this binary, set before any grove code runs.
-    unsafe { std::env::set_var(grove::git::snapshot::SNAPSHOT_ENV, "1") };
+    unsafe {
+        std::env::set_var(grove::git::snapshot::SNAPSHOT_ENV, "1");
+        std::env::set_var("GROVE_JOB_QUEUE_CMD", r#"echo {"jobs":[]}"#);
+    }
 
     let tmp = tempfile::tempdir_in(&root).unwrap();
     let bare = tmp.path().join("bare.git");
