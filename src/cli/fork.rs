@@ -78,13 +78,21 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     // By default the fork is a copy of the clean base checkout (tracked files
     // only), moved to the source branch, as `grove new` does. It starts with a
     // cold build. `--copy-source` copies the source lane itself instead,
-    // build output included.
+    // build output included, and so does `--warm` (below).
     let target_dir = target.parent().unwrap_or(&cx.resolved.work_dir);
     let mut copied_from = None;
     let mut reflinked = false;
     let mut how = "reflink";
     let warm_from = args.warm.then_some(source_project.path.as_path());
-    let made = if args.copy_source {
+    // A warm fork copies the source lane itself when it is a subvolume, not
+    // the base. A copy of the base is checked out to the source branch, which
+    // rewrites every file that differs between the two with a new mtime; the
+    // copied build output then looks stale to cargo and MSBuild, and the
+    // first build redoes almost everything. The source's own snapshot keeps
+    // its files' mtimes, so the output stays fresh.
+    let from_source = args.copy_source
+        || (args.warm && crate::git::btrfs::is_subvolume(&source_project.path));
+    let made = if from_source {
         copied_from = Some(source_project.path.clone());
         // A source lane that is a subvolume is snapshotted, build output and
         // all, at almost no cost; any other is reflink-copied as before.

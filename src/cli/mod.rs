@@ -109,7 +109,10 @@ pub enum Command {
         copy_source: bool,
         /// Start with the source lane's build output: a snapshot of each of
         /// its build subvolumes (`build_subvolumes` in .grove/config.json).
-        /// Without it the fork's build folders start empty.
+        /// Without it the fork's build folders start empty. When the source
+        /// lane is a subvolume, the fork is a snapshot of it (as with
+        /// --copy-source), so source files keep their times and the copied
+        /// output stays fresh.
         #[arg(long)]
         warm: bool,
     },
