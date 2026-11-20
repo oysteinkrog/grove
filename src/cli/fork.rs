@@ -164,6 +164,9 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
 
     let mut event = crate::events::Event::for_project("fork", &cx.id, &new_tag, &project);
     event.ttl = args.ttl.clone();
+    let copy_kind = if reflinked { how } else { "checkout" };
+    event.copy = Some(copy_kind.to_string());
+    event.fallback = crate::fallback::report(copy_kind, &new_tag);
 
     crate::registry::Registry::insert_on_disk(&cx.grove_dir(), new_tag.clone(), project)
         .map_err(|e| GroveError::Registry { msg: e.to_string() })?;

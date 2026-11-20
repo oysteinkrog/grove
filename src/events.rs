@@ -142,6 +142,12 @@ pub struct Event {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ppid: Option<u32>,
+    /// How a new lane was made: snapshot, reflink or checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+    /// Why it is not a snapshot while snapshot lanes are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
     #[serde(flatten)]
     pub owner: Owner,
 }
@@ -162,6 +168,8 @@ impl Default for Event {
             cwd: None,
             pid: None,
             ppid: None,
+            copy: None,
+            fallback: None,
             owner: Owner::default(),
         }
     }

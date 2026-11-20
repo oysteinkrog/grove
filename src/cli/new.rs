@@ -114,6 +114,9 @@ pub fn run(args: &NewArgs, cx: &RepoContext) -> Result<()> {
 
     let mut event = crate::events::Event::for_project("new", &cx.id, &args.tag, &project);
     event.ttl = args.ttl.clone();
+    let how = if reflinked { how } else { "checkout" };
+    event.copy = Some(how.to_string());
+    event.fallback = crate::fallback::report(how, &args.tag);
 
     crate::registry::Registry::insert_on_disk(&cx.grove_dir(), args.tag.clone(), project)
         .map_err(|e| GroveError::Registry { msg: e.to_string() })?;
@@ -186,6 +189,7 @@ pub(crate) fn add_from_source(
         }
         Err(why) if snapshot_enabled() => {
             eprintln!("note: not a snapshot lane: {why}");
+            crate::fallback::note(format!("not a snapshot lane: {why}"));
         }
         Err(_) => {}
     }

@@ -112,10 +112,14 @@ fn a_warm_fork_rebuilds_nothing() {
         eprintln!("skipping: {} is not on btrfs", root.display());
         return;
     }
-    // SAFETY: the only test in this binary, set before any grove code runs.
-    unsafe { std::env::set_var(grove::git::snapshot::SNAPSHOT_ENV, "1") };
-
     let tmp = tempfile::tempdir_in(&root).unwrap();
+    let event_log = tmp.path().join("events.jsonl");
+    // SAFETY: the only test in this binary, set before any grove code runs.
+    unsafe {
+        std::env::set_var(grove::git::snapshot::SNAPSHOT_ENV, "1");
+        std::env::set_var("GROVE_EVENT_LOG", &event_log);
+    }
+    grove::events::enable();
     let bare = tmp.path().join("bare.git");
     let main = tmp.path().join("master");
     let work_dir = tmp.path().to_path_buf();
@@ -207,4 +211,34 @@ fn a_warm_fork_rebuilds_nothing() {
         compiled.is_empty(),
         "a warm fork recompiled {compiled:?}: its sources look newer than the copied output"
     );
+    let last_event = || {
+        let text = std::fs::read_to_string(&event_log).unwrap();
+        serde_json::from_str::<serde_json::Value>(text.lines().last().unwrap()).unwrap()
+    };
+    let event = last_event();
+    assert_eq!(event["op"], "fork");
+    assert_eq!(event["copy"], "snapshot");
+    assert!(event.get("fallback").is_none());
+
+    // A base grove cannot use: the lane falls back, and its event says why.
+    let base = grove::git::base::base_path(&work_dir);
+    std::fs::write(base.join("notes.txt"), "someone's work\n").unwrap();
+    grove::cli::new::run(
+        &grove::cli::new::NewArgs {
+            tag: "plain".to_string(),
+            issue: None,
+            branch: None,
+            base: None,
+            no_fetch: true,
+            ephemeral: true,
+            ttl: None,
+        },
+        &context(&main, &work_dir),
+    )
+    .unwrap();
+    let event = last_event();
+    assert_eq!(event["op"], "new");
+    assert_ne!(event["copy"], "snapshot");
+    let why = event["fallback"].as_str().unwrap_or_default();
+    assert!(why.contains("notes.txt"), "fallback reason: {why}");
 }

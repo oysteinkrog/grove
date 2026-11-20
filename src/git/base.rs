@@ -143,6 +143,10 @@ impl ShellBackend {
                     "warning: not using the base checkout {}: {msg}",
                     base.display()
                 );
+                crate::fallback::note(format!(
+                    "not using the base checkout {}: {msg}",
+                    base.display()
+                ));
                 None
             }
         }
