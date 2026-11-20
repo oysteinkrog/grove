@@ -281,21 +281,59 @@ fn infer_source_from_cwd(cx: &RepoContext) -> Result<String> {
     })
 }
 
-/// `git clean -fdqX` in the new lane `target`, except its build folders and
-/// `.scratch`, so a warm fork made from the source lane keeps only tracked
-/// files and build output.
+/// Remove the source's ignored files from the new lane `target`, except its
+/// build folders and `.scratch`, so a warm fork made from the source lane
+/// keeps only tracked files and build output. An ignored folder that holds
+/// a build folder (`out/` around `out/bin`) is entered, not removed.
 fn strip_ignored_except_build(cx: &RepoContext, target: &std::path::Path) -> Result<()> {
-    let build = crate::config::repo::lane_layout(&cx.resolved.work_dir)
+    use std::path::{Path, PathBuf};
+    let mut keep: Vec<PathBuf> = crate::config::repo::lane_layout(&cx.resolved.work_dir)
         .map(|(b, _)| b)
         .unwrap_or_default();
-    let mut args: Vec<String> = ["clean", "-fdqX", "--", "."]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    args.push(":(exclude).scratch".to_string());
-    for rel in &build {
-        args.push(format!(":(exclude){}", rel.display()));
+    keep.push(PathBuf::from(".scratch"));
+    let listed = ShellBackend::new().run_stdout(
+        target,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?;
+    fn remove(path: &Path) -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    ShellBackend::new().run(target, &refs)
+    fn strip(root: &Path, rel: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
+        if keep.iter().any(|k| rel.starts_with(k)) {
+            return Ok(());
+        }
+        if keep.iter().any(|k| k.starts_with(rel)) {
+            for entry in std::fs::read_dir(root.join(rel))? {
+                let entry = entry?;
+                strip(root, &rel.join(entry.file_name()), keep)?;
+            }
+            return Ok(());
+        }
+        match remove(&root.join(rel)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+    for line in listed.lines() {
+        let rel = PathBuf::from(line.trim_end_matches('/'));
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        strip(target, &rel, &keep).map_err(|e| GroveError::GitCommandFailed {
+            cmd: format!("remove the ignored file {}", rel.display()),
+            stderr: e.to_string(),
+        })?;
+    }
+    Ok(())
 }

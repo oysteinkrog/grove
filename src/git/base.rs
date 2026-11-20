@@ -266,7 +266,15 @@ impl ShellBackend {
         // one named path at a time. Falling back to a full checkout for them
         // costs every new lane its snapshot and its warm build. Anything else
         // (unknown ignored files, changed or untracked files) still stops it.
-        if let Some(paths) = disposable_only(base, &dirty) {
+        let matching = if !dirty.is_empty() && dirty.lines().all(|l| l.starts_with("!! ")) {
+            // Each ignored path as its pattern matched it, so a cache folder
+            // in an untracked folder is named itself, not as its parent.
+            self.run_stdout(base, &["status", "--porcelain", "--ignored=matching"])
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if let Some(paths) = disposable_only(base, &matching) {
             eprintln!(
                 "note: removing disposable ignored files from the base checkout {}: {}",
                 base.display(),
