@@ -87,7 +87,11 @@ fn cargo_build(dir: &Path) -> (f64, Vec<String>) {
         .unwrap();
     let secs = start.elapsed().as_secs_f64();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "cargo build in {}: {err}", dir.display());
+    assert!(
+        out.status.success(),
+        "cargo build in {}: {err}",
+        dir.display()
+    );
     let compiled = err
         .lines()
         .filter(|l| l.trim_start().starts_with("Compiling"))
