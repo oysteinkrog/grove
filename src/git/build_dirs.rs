@@ -289,12 +289,14 @@ pub fn stash_warm(source: &Path, rels: &[PathBuf], staging: &Path) -> Result<Pat
     std::fs::create_dir_all(staging).map_err(|e| format!("mkdir {}: {e}", staging.display()))?;
     // create_dir, not create_dir_all: never share a folder. A name left by
     // a dead run whose pid came back is skipped.
+    let mut tries = 0;
     let dir = loop {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = staging.join(format!("warm-{}-{n}", std::process::id()));
+        tries += 1;
         match std::fs::create_dir(&dir) {
             Ok(()) => break dir,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1000 => continue,
             Err(e) => return Err(format!("mkdir {}: {e}", dir.display())),
         }
     };
