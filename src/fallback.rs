@@ -5,7 +5,9 @@
 //! stray `__pycache__` folder in the base had made 141 lanes in two days fall
 //! back, and the one-line warning went unseen for ten days. So the reason is
 //! kept here, printed as a block on stderr, and written into the lane's
-//! `new` or `fork` event (`copy` and `fallback` fields in events.jsonl).
+//! `new` or `fork` event (`copy` and `fallback` fields in events.jsonl), and
+//! as one line in `fallback.log` next to that log (time, tag, how, reason),
+//! for a watcher.
 
 use std::sync::Mutex;
 
@@ -44,6 +46,13 @@ pub fn report(how: &str, tag: &str) -> Option<String> {
     eprintln!("grove: reason: {reason}");
     eprintln!("grove: fix the cause so the next lanes are snapshots again.");
     eprintln!();
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    crate::events::append_line_beside(
+        "fallback.log",
+        &format!("{now}\t{tag}\t{how}\t{}", reason.replace(['\n', '\t'], " ")),
+    );
     Some(reason)
 }
 

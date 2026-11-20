@@ -241,4 +241,9 @@ fn a_warm_fork_rebuilds_nothing() {
     assert_ne!(event["copy"], "snapshot");
     let why = event["fallback"].as_str().unwrap_or_default();
     assert!(why.contains("notes.txt"), "fallback reason: {why}");
+    let fallback_log = std::fs::read_to_string(tmp.path().join("fallback.log")).unwrap();
+    assert_eq!(fallback_log.lines().count(), 1, "{fallback_log}");
+    let fields: Vec<&str> = fallback_log.trim_end().split('\t').collect();
+    assert_eq!(fields[1], "plain");
+    assert!(fields[3].contains("notes.txt"));
 }

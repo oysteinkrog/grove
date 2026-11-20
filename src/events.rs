@@ -260,6 +260,30 @@ pub fn append_to(path: &Path, event: &Event) -> std::io::Result<()> {
     file.write_all(&line)
 }
 
+/// Append one plain text line to `name` next to the event log, when logging
+/// is on (the `grove` binary only). Never fails: a problem becomes a warning.
+pub fn append_line_beside(name: &str, line: &str) {
+    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(path) = log_path().and_then(|p| p.parent().map(|d| d.join(name))) else {
+        return;
+    };
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        file.write_all(format!("{line}\n").as_bytes())
+    };
+    if let Err(e) = write() {
+        eprintln!("grove: warning: could not write {}: {e}", path.display());
+    }
+}
+
 /// Append to the default log. Never fails: a problem becomes a warning.
 pub fn record(event: &Event) {
     if ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
