@@ -286,21 +286,39 @@ fn infer_source_from_cwd(cx: &RepoContext) -> Result<String> {
 /// keeps only tracked files and build output. An ignored folder that holds
 /// a build folder (`out/` around `out/bin`) is entered, not removed.
 fn strip_ignored_except_build(cx: &RepoContext, target: &std::path::Path) -> Result<()> {
-    use std::path::{Path, PathBuf};
-    let mut keep: Vec<PathBuf> = crate::config::repo::lane_layout(&cx.resolved.work_dir)
+    let mut keep: Vec<std::path::PathBuf> = crate::config::repo::lane_layout(&cx.resolved.work_dir)
         .map(|(b, _)| b)
         .unwrap_or_default();
-    keep.push(PathBuf::from(".scratch"));
-    let listed = ShellBackend::new().run_stdout(
-        target,
-        &[
+    keep.push(std::path::PathBuf::from(".scratch"));
+    strip_ignored_except(target, &keep)
+}
+
+/// Remove every ignored path in `target` except those under `keep`.
+fn strip_ignored_except(target: &std::path::Path, keep: &[std::path::PathBuf]) -> Result<()> {
+    use std::path::{Path, PathBuf};
+    // -z and raw bytes: names are neither trimmed nor quoted.
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(target)
+        .args([
             "ls-files",
+            "-z",
             "--others",
             "--ignored",
             "--exclude-standard",
             "--directory",
-        ],
-    )?;
+        ])
+        .output()
+        .map_err(|e| GroveError::GitCommandFailed {
+            cmd: "git ls-files --ignored".to_string(),
+            stderr: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(GroveError::GitCommandFailed {
+            cmd: "git ls-files --ignored".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
     fn remove(path: &Path) -> std::io::Result<()> {
         let meta = std::fs::symlink_metadata(path)?;
         if meta.is_dir() {
@@ -313,7 +331,12 @@ fn strip_ignored_except_build(cx: &RepoContext, target: &std::path::Path) -> Res
         if keep.iter().any(|k| rel.starts_with(k)) {
             return Ok(());
         }
-        if keep.iter().any(|k| k.starts_with(rel)) {
+        let is_real_dir = std::fs::symlink_metadata(root.join(rel))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if is_real_dir && keep.iter().any(|k| k.starts_with(rel)) {
+            // Enter a real folder only, never a symlink: its target may be
+            // outside the lane. A symlink is removed itself.
             for entry in std::fs::read_dir(root.join(rel))? {
                 let entry = entry?;
                 strip(root, &rel.join(entry.file_name()), keep)?;
@@ -325,15 +348,72 @@ fn strip_ignored_except_build(cx: &RepoContext, target: &std::path::Path) -> Res
             _ => Ok(()),
         }
     }
-    for line in listed.lines() {
-        let rel = PathBuf::from(line.trim_end_matches('/'));
-        if rel.as_os_str().is_empty() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in out.stdout.split(|b| *b == 0) {
+        let name = name.strip_suffix(b"/").unwrap_or(name);
+        if name.is_empty() {
             continue;
         }
-        strip(target, &rel, &keep).map_err(|e| GroveError::GitCommandFailed {
+        let rel = PathBuf::from(std::ffi::OsStr::from_bytes(name));
+        strip(target, &rel, keep).map_err(|e| GroveError::GitCommandFailed {
             cmd: format!("remove the ignored file {}", rel.display()),
             stderr: e.to_string(),
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_ignored_except;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn strip_keeps_tracked_and_kept_paths_and_never_follows_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lane = tmp.path().join("lane");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("bin")).unwrap();
+        std::fs::write(outside.join("sibling.txt"), "keep me").unwrap();
+        std::fs::create_dir_all(&lane).unwrap();
+        git(&lane, &["init", "-q"]);
+        std::fs::write(lane.join(".gitignore"), "*.env\nout\nbuild/\n").unwrap();
+        std::fs::write(lane.join("local.env"), "tracked").unwrap();
+        git(&lane, &["add", "-f", ".gitignore", "local.env"]);
+        // An ignored name that differs from a tracked one only by a space,
+        // and one with a newline.
+        std::fs::write(lane.join(" local.env"), "ignored").unwrap();
+        std::fs::write(lane.join("a\nb.env"), "ignored").unwrap();
+        // An ignored symlink to a folder outside the lane, around a kept path.
+        std::os::unix::fs::symlink(&outside, lane.join("out")).unwrap();
+        std::fs::create_dir_all(lane.join("build")).unwrap();
+        std::fs::write(lane.join("build/o.bin"), "kept").unwrap();
+
+        let keep = [PathBuf::from("out/bin"), PathBuf::from("build")];
+        strip_ignored_except(&lane, &keep).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(lane.join("local.env")).unwrap(),
+            "tracked"
+        );
+        assert!(!lane.join(" local.env").exists());
+        assert!(!lane.join("a\nb.env").exists());
+        assert!(lane.join("build/o.bin").is_file());
+        assert!(std::fs::symlink_metadata(lane.join("out")).is_err());
+        assert!(outside.join("sibling.txt").is_file());
+        assert!(outside.join("bin").is_dir());
+    }
 }

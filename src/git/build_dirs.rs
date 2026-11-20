@@ -284,12 +284,28 @@ pub fn prepare_new_lane(lane: &Path, rels: &[PathBuf], warm_from: Option<&Path>)
 /// Returns the folder, laid out like a lane (`<dir>/<rel>`), for
 /// [`prepare_new_lane`]'s `warm_from`; remove it with [`drop_warm_stash`].
 pub fn stash_warm(source: &Path, rels: &[PathBuf], staging: &Path) -> Result<PathBuf, String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     sweep_warm_stashes(staging, rels);
-    let dir = staging.join(format!("warm-{}", std::process::id()));
-    if dir.exists() {
-        drop_warm_stash(&dir, rels);
+    std::fs::create_dir_all(staging).map_err(|e| format!("mkdir {}: {e}", staging.display()))?;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = staging.join(format!("warm-{}-{n}", std::process::id()));
+    // create_dir, not create_dir_all: fails rather than share a folder.
+    std::fs::create_dir(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    // A build running in the source can leave its output half written or
+    // newer than the sources the fork gets. Builds here run through jobd, so
+    // a job waiting or running in the source lane means the fork starts
+    // cold. When the queue cannot be read, the copy goes ahead with a note.
+    match read_job_queue().and_then(|q| jobs_in_lane(&q, source)) {
+        Ok(jobs) if jobs.is_empty() => {}
+        Ok(jobs) => {
+            drop_warm_stash(&dir, rels);
+            return Err(format!(
+                "a build job is queued or running in the source ({}); the fork starts cold",
+                jobs.into_iter().take(3).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Err(e) => eprintln!("note: could not check the job queue ({e}); copying anyway"),
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     for rel in rels {
         let from = source.join(rel);
         if !btrfs::is_subvolume(&from) {
@@ -333,11 +349,12 @@ fn sweep_warm_stashes(staging: &Path, rels: &[PathBuf]) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(pid) = name
             .strip_prefix("warm-")
+            .and_then(|p| p.split('-').next())
             .and_then(|p| p.parse::<u32>().ok())
         else {
             continue;
         };
-        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
             drop_warm_stash(&entry.path(), rels);
         }
     }

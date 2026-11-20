@@ -73,8 +73,10 @@ fn context(main: &Path, work_dir: &Path) -> RepoContext {
     }
 }
 
-/// Run `cargo build` in `dir`; returns (seconds, crates compiled).
-fn cargo_build(dir: &Path) -> (f64, Vec<String>) {
+/// Run `cargo build` in `dir` with a private, empty CARGO_HOME, so no user
+/// config can put the output or fingerprints anywhere but `dir/target`;
+/// returns (seconds, crates compiled).
+fn cargo_build(dir: &Path, cargo_home: &Path) -> (f64, Vec<String>) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let start = Instant::now();
     let out = Command::new(cargo)
@@ -83,6 +85,8 @@ fn cargo_build(dir: &Path) -> (f64, Vec<String>) {
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .env_remove("CARGO_MANIFEST_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env("CARGO_HOME", cargo_home)
         .output()
         .unwrap();
     let secs = start.elapsed().as_secs_f64();
@@ -174,7 +178,9 @@ fn a_warm_fork_rebuilds_nothing() {
     )
     .unwrap();
     let src = lane("src");
-    let (cold, compiled) = cargo_build(&src);
+    let cargo_home = tmp.path().join("cargo-home");
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    let (cold, compiled) = cargo_build(&src, &cargo_home);
     assert_eq!(compiled.len(), 1, "{compiled:?}");
     eprintln!("source lane cold build: {cold:.2} s");
     std::fs::write(src.join(".env"), "SECRET=local\n").unwrap();
@@ -213,7 +219,7 @@ fn a_warm_fork_rebuilds_nothing() {
     // The output is really in the fork's own target, not in a shared cache.
     assert!(btrfs::is_subvolume(&hot.join("target")));
     assert!(hot.join("target/debug/libwarmcrate.rlib").is_file());
-    let (warm, compiled) = cargo_build(&hot);
+    let (warm, compiled) = cargo_build(&hot, &cargo_home);
     eprintln!("warm fork build: {warm:.2} s, compiled {compiled:?}");
     assert!(
         compiled.is_empty(),

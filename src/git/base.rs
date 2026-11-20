@@ -261,8 +261,8 @@ impl ShellBackend {
         let mut dirty = self
             .run_stdout(base, &["status", "--porcelain", "--ignored"])
             .map_err(|e| e.to_string())?;
-        // Known disposable ignored files (a Python cache, a beads database
-        // that no process has open): grove owns the base, so it removes them,
+        // Tool caches (a Python __pycache__ folder, .pyc files): grove owns
+        // the base, so it removes them,
         // one named path at a time. Falling back to a full checkout for them
         // costs every new lane its snapshot and its warm build. Anything else
         // (unknown ignored files, changed or untracked files) still stops it.
@@ -274,7 +274,7 @@ impl ShellBackend {
         } else {
             String::new()
         };
-        if let Some(paths) = disposable_only(base, &matching) {
+        if let Some(paths) = disposable_only(&matching) {
             eprintln!(
                 "note: removing disposable ignored files from the base checkout {}: {}",
                 base.display(),
@@ -321,40 +321,28 @@ impl ShellBackend {
 /// Folder names that only ever hold caches a tool rebuilds.
 const CACHE_DIRS: [&str; 4] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
 
-/// When every entry of `status` (`git status --porcelain --ignored` output)
-/// is an ignored file grove may delete from the base, the relative paths;
-/// else `None`. Deletable: a cache folder or `.pyc` file, and files under
-/// `.beads/` that no process has open (a `br` run in the base leaves its
-/// database there; deleting it under a running `br` would split its data).
-fn disposable_only(base: &Path, status: &str) -> Option<Vec<PathBuf>> {
+/// When every entry of `status` (`git status --porcelain --ignored=matching`
+/// output) is a tool cache grove may delete from the base, the relative
+/// paths; else `None`. Only cache folders and `.pyc` files: a beads
+/// database or anything else may be in use, so it stops grove instead.
+fn disposable_only(status: &str) -> Option<Vec<PathBuf>> {
     if status.is_empty() {
         return None;
     }
     let mut paths = Vec::new();
-    let mut beads = Vec::new();
     for line in status.lines() {
         let rel = PathBuf::from(line.strip_prefix("!! ")?.trim_end_matches('/'));
-        if rel.as_os_str().is_empty() || rel.is_absolute() {
+        if rel.as_os_str().is_empty() || rel.is_absolute() || line.contains('"') {
             return None;
         }
         let cache = rel
             .components()
             .any(|c| CACHE_DIRS.iter().any(|d| c.as_os_str() == *d))
             || rel.extension().is_some_and(|e| e == "pyc");
-        if cache {
-            paths.push(rel);
-        } else if rel.starts_with(".beads") && rel.components().count() > 1 {
-            beads.push(base.join(&rel));
-            paths.push(rel);
-        } else {
+        if !cache {
             return None;
         }
-    }
-    if !beads.is_empty() {
-        match crate::git::build_dirs::processes_using(Path::new("/proc"), &beads) {
-            Ok(users) if users.is_empty() => {}
-            _ => return None,
-        }
+        paths.push(rel);
     }
     Some(paths)
 }
@@ -513,33 +501,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disposable_only_accepts_caches_and_closed_beads_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
-        assert_eq!(disposable_only(base, ""), None);
+    fn disposable_only_accepts_tool_caches_only() {
+        assert_eq!(disposable_only(""), None);
         assert_eq!(
-            disposable_only(base, "!! a/__pycache__/\n!! b/x.pyc"),
+            disposable_only("!! a/__pycache__/\n!! b/x.pyc"),
             Some(vec![
                 PathBuf::from("a/__pycache__"),
                 PathBuf::from("b/x.pyc")
             ])
         );
-        std::fs::create_dir_all(base.join(".beads")).unwrap();
-        std::fs::write(base.join(".beads/beads.db"), "x").unwrap();
-        assert_eq!(
-            disposable_only(base, "!! .beads/beads.db"),
-            Some(vec![PathBuf::from(".beads/beads.db")])
-        );
-        // An open database is left alone.
-        let _open = std::fs::File::open(base.join(".beads/beads.db")).unwrap();
-        assert_eq!(disposable_only(base, "!! .beads/beads.db"), None);
-        // Unknown ignored files, untracked or changed files: never.
-        assert_eq!(disposable_only(base, "!! local.env"), None);
-        assert_eq!(
-            disposable_only(base, "!! a/__pycache__/\n?? notes.txt"),
-            None
-        );
-        assert_eq!(disposable_only(base, "M a.txt"), None);
+        // A beads database may be open; unknown ignored files, untracked or
+        // changed files: never.
+        assert_eq!(disposable_only("!! .beads/beads.db"), None);
+        assert_eq!(disposable_only("!! local.env"), None);
+        assert_eq!(disposable_only("!! a/__pycache__/\n?? notes.txt"), None);
+        assert_eq!(disposable_only("M a.txt"), None);
     }
     use std::process::Command;
 
