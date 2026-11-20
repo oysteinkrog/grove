@@ -586,6 +586,67 @@ fn fork_from_base_has_source_head_and_no_local_files() {
     }
 }
 
+/// Ignored files in the base checkout (a Python cache) are removed, so the
+/// base is still used; an untracked file still stops grove from using it.
+#[test]
+fn ignored_files_in_the_base_are_removed_untracked_ones_are_kept() {
+    common::isolate_machine_lock();
+    let (_bare, clone) = make_bare_and_clone("if");
+    let work_dir = TempDir::new().unwrap();
+    if !reflink_works(work_dir.path()) {
+        eprintln!("skipping: no reflinks, so no base checkout");
+        return;
+    }
+    let grove_dir = work_dir.path().join(".grove");
+    live_source_lane(clone.path(), work_dir.path());
+    let cx = make_context_with_project(
+        clone.path(),
+        work_dir.path(),
+        &grove_dir,
+        "if",
+        "src",
+        "feature",
+    );
+    let fork_to = |tag: &str| {
+        let args = ForkArgs {
+            positionals: vec!["src".to_string(), tag.to_string()],
+            issue: None,
+            branch: None,
+            no_fetch: true,
+            ephemeral: false,
+            ttl: None,
+            copy_source: false,
+            warm: false,
+        };
+        run(&args, &cx).expect("fork should succeed");
+    };
+    fork_to("one");
+    let base = grove::git::base::base_path(work_dir.path());
+    assert!(base.exists());
+
+    let common = std::path::PathBuf::from(git_out(
+        clone.path(),
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    std::fs::create_dir_all(common.join("info")).unwrap();
+    std::fs::write(common.join("info/exclude"), "__pycache__/\n").unwrap();
+    std::fs::create_dir_all(base.join("__pycache__")).unwrap();
+    std::fs::write(base.join("__pycache__/tool.pyc"), "cache").unwrap();
+    fork_to("two");
+    assert!(
+        !base.join("__pycache__").exists(),
+        "grove must remove ignored files from its base"
+    );
+    assert!(!work_dir.path().join("two/__pycache__").exists());
+
+    std::fs::write(base.join("notes.txt"), "someone's work\n").unwrap();
+    fork_to("three");
+    assert!(
+        base.join("notes.txt").exists(),
+        "an untracked file in the base must never be deleted"
+    );
+}
+
 /// `--copy-source` keeps the old behaviour: the source lane itself is copied,
 /// so ignored build output comes along, while edits and untracked files are
 /// still dropped.

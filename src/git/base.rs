@@ -254,9 +254,26 @@ impl ShellBackend {
             drop(heavy);
         }
 
-        let dirty = self
+        let mut dirty = self
             .run_stdout(base, &["status", "--porcelain", "--ignored"])
             .map_err(|e| e.to_string())?;
+        // Ignored files only (a Python cache, a beads database): grove owns
+        // the base, so it removes them. Falling back to a full checkout for
+        // them costs every new lane its snapshot and its warm build.
+        // Changed or untracked files may be someone's work: those still stop.
+        if !dirty.is_empty() && dirty.lines().all(|l| l.starts_with("!! ")) {
+            let names: Vec<&str> = dirty.lines().map(|l| &l[3..]).take(5).collect();
+            eprintln!(
+                "note: removing ignored files from the base checkout {}: {}",
+                base.display(),
+                names.join(", ")
+            );
+            self.run(base, &["clean", "-fdqX"])
+                .map_err(|e| e.to_string())?;
+            dirty = self
+                .run_stdout(base, &["status", "--porcelain", "--ignored"])
+                .map_err(|e| e.to_string())?;
+        }
         if !dirty.is_empty() {
             let first: Vec<&str> = dirty.lines().take(5).collect();
             return Err(format!(
@@ -336,9 +353,26 @@ impl ShellBackend {
         if !base.join(".git").is_file() {
             return Err("it exists but is not a git worktree; remove it to recreate".into());
         }
-        let dirty = self
+        let mut dirty = self
             .run_stdout(base, &["status", "--porcelain", "--ignored"])
             .map_err(|e| e.to_string())?;
+        // Ignored files only (a Python cache, a beads database): grove owns
+        // the base, so it removes them. Falling back to a full checkout for
+        // them costs every new lane its snapshot and its warm build.
+        // Changed or untracked files may be someone's work: those still stop.
+        if !dirty.is_empty() && dirty.lines().all(|l| l.starts_with("!! ")) {
+            let names: Vec<&str> = dirty.lines().map(|l| &l[3..]).take(5).collect();
+            eprintln!(
+                "note: removing ignored files from the base checkout {}: {}",
+                base.display(),
+                names.join(", ")
+            );
+            self.run(base, &["clean", "-fdqX"])
+                .map_err(|e| e.to_string())?;
+            dirty = self
+                .run_stdout(base, &["status", "--porcelain", "--ignored"])
+                .map_err(|e| e.to_string())?;
+        }
         if !dirty.is_empty() {
             return Err(format!(
                 "it is not clean, so it was not converted to a subvolume; remove it with \
