@@ -90,8 +90,8 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     // copied build output then looks stale to cargo and MSBuild, and the
     // first build redoes almost everything. The source's own snapshot keeps
     // its files' mtimes, so the output stays fresh.
-    let from_source = args.copy_source
-        || (args.warm && crate::git::btrfs::is_subvolume(&source_project.path));
+    let from_source =
+        args.copy_source || (args.warm && crate::git::btrfs::is_subvolume(&source_project.path));
     let made = if from_source {
         copied_from = Some(source_project.path.clone());
         // A source lane that is a subvolume is snapshotted, build output and
