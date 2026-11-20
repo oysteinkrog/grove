@@ -92,6 +92,7 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     // its files' mtimes, so the output stays fresh.
     let from_source =
         args.copy_source || (args.warm && crate::git::btrfs::is_subvolume(&source_project.path));
+    crate::fallback::reset();
     let made = if from_source {
         copied_from = Some(source_project.path.clone());
         // A source lane that is a subvolume is snapshotted, build output and
@@ -125,6 +126,12 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     if let Some(kind) = made {
         reflinked = true;
         how = kind;
+    }
+    if args.warm && !args.copy_source && from_source && how == "snapshot" {
+        // --warm takes build output only: drop the source's other ignored
+        // files (a local .env, a database), keeping the build folders and the
+        // lane's own .scratch. Nothing uses the new lane yet.
+        strip_ignored_except_build(cx, &target)?;
     }
     if args.warm && how != "snapshot" {
         eprintln!(
@@ -166,10 +173,10 @@ pub fn run(args: &ForkArgs, cx: &RepoContext) -> Result<()> {
     event.ttl = args.ttl.clone();
     let copy_kind = if reflinked { how } else { "checkout" };
     event.copy = Some(copy_kind.to_string());
-    event.fallback = crate::fallback::report(copy_kind, &new_tag);
 
     crate::registry::Registry::insert_on_disk(&cx.grove_dir(), new_tag.clone(), project)
         .map_err(|e| GroveError::Registry { msg: e.to_string() })?;
+    event.fallback = crate::fallback::report(copy_kind, &new_tag);
     crate::events::record(&event);
 
     println!("Forked '{}' \u{2192} '{}'", source_tag, new_tag);
@@ -272,4 +279,23 @@ fn infer_source_from_cwd(cx: &RepoContext) -> Result<String> {
     best.map(|(_, tag)| tag).ok_or_else(|| GroveError::RepoDiscovery {
         hint: "cwd is not inside any known project; pass source explicitly: grove fork <source> <new-tag>".to_string(),
     })
+}
+
+/// `git clean -fdqX` in the new lane `target`, except its build folders and
+/// `.scratch`, so a warm fork made from the source lane keeps only tracked
+/// files and build output.
+fn strip_ignored_except_build(cx: &RepoContext, target: &std::path::Path) -> Result<()> {
+    let build = crate::config::repo::lane_layout(&cx.resolved.work_dir)
+        .map(|(b, _)| b)
+        .unwrap_or_default();
+    let mut args: Vec<String> = ["clean", "-fdqX", "--", "."]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.push(":(exclude).scratch".to_string());
+    for rel in &build {
+        args.push(format!(":(exclude){}", rel.display()));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    ShellBackend::new().run(target, &refs)
 }

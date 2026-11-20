@@ -276,6 +276,73 @@ pub fn prepare_new_lane(lane: &Path, rels: &[PathBuf], warm_from: Option<&Path>)
     notes
 }
 
+/// Snapshot the source lane's build subvolumes into a private folder under
+/// `staging`, before the lane itself is snapshotted. Taking the build output
+/// first means it is never newer than the source files the fork gets: a
+/// build that runs in the source between the two snapshots can only make
+/// the fork's output look stale (a rebuild), never fresh for old sources.
+/// Returns the folder, laid out like a lane (`<dir>/<rel>`), for
+/// [`prepare_new_lane`]'s `warm_from`; remove it with [`drop_warm_stash`].
+pub fn stash_warm(source: &Path, rels: &[PathBuf], staging: &Path) -> Result<PathBuf, String> {
+    sweep_warm_stashes(staging, rels);
+    let dir = staging.join(format!("warm-{}", std::process::id()));
+    if dir.exists() {
+        drop_warm_stash(&dir, rels);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    for rel in rels {
+        let from = source.join(rel);
+        if !btrfs::is_subvolume(&from) {
+            continue;
+        }
+        let to = dir.join(rel);
+        let made = to
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|_| btrfs::snapshot(&from, &to, false).map_err(|e| e.to_string()));
+        if let Err(e) = made {
+            drop_warm_stash(&dir, rels);
+            return Err(format!("snapshot {}: {e}", from.display()));
+        }
+    }
+    Ok(dir)
+}
+
+/// Delete a folder made by [`stash_warm`]: its snapshots, then the folder.
+pub fn drop_warm_stash(dir: &Path, rels: &[PathBuf]) {
+    for rel in rels {
+        let p = dir.join(rel);
+        if btrfs::is_subvolume(&p)
+            && let Err(e) = btrfs::delete_subvolume(&p, &[])
+        {
+            eprintln!("warning: could not delete {}: {e}", p.display());
+        }
+    }
+    if let Err(e) = std::fs::remove_dir_all(dir) {
+        eprintln!("warning: could not remove {}: {e}", dir.display());
+    }
+}
+
+/// Stashes left by grove runs that died.
+fn sweep_warm_stashes(staging: &Path, rels: &[PathBuf]) {
+    let Ok(entries) = std::fs::read_dir(staging) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("warm-")
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            drop_warm_stash(&entry.path(), rels);
+        }
+    }
+}
+
 /// Replace a missing or empty `lane/rel` with a writable snapshot of the
 /// subvolume `from`. `Ok(false)` when `lane/rel` holds something.
 fn warm_copy(from: &Path, lane: &Path, rel: &Path) -> Result<bool, String> {

@@ -68,6 +68,7 @@ pub fn run(args: &NewArgs, cx: &RepoContext) -> Result<()> {
     let target_dir = target.parent().unwrap_or(&cx.resolved.work_dir);
     let mut copied_from = None;
     let mut reflinked = false;
+    crate::fallback::reset();
     let prepared = prepare_base_for(&backend, cx, &base_ref, target_dir);
     let mut how = "reflink";
     if let Some(prepared) = prepared {
@@ -116,10 +117,10 @@ pub fn run(args: &NewArgs, cx: &RepoContext) -> Result<()> {
     event.ttl = args.ttl.clone();
     let how = if reflinked { how } else { "checkout" };
     event.copy = Some(how.to_string());
-    event.fallback = crate::fallback::report(how, &args.tag);
 
     crate::registry::Registry::insert_on_disk(&cx.grove_dir(), args.tag.clone(), project)
         .map_err(|e| GroveError::Registry { msg: e.to_string() })?;
+    event.fallback = crate::fallback::report(how, &args.tag);
     crate::events::record(&event);
 
     println!("Created project '{}'", args.tag);
@@ -166,7 +167,26 @@ pub(crate) fn add_from_source(
     use crate::git::snapshot::{Checkout, snapshot_enabled, staging_dir};
     match backend.snapshot_probe(source, target) {
         Ok(probe) => {
-            backend.worktree_add_snapshot(
+            let layout = crate::config::repo::lane_layout(&cx.resolved.work_dir);
+            // The source's build output is taken before the lane itself, so
+            // it is never newer than the sources the fork gets.
+            let stash = match (&layout, warm_from) {
+                (Ok((build, _)), Some(from)) => {
+                    match crate::git::build_dirs::stash_warm(
+                        from,
+                        build,
+                        &staging_dir(&cx.resolved.work_dir),
+                    ) {
+                        Ok(dir) => Some(dir),
+                        Err(e) => {
+                            eprintln!("warning: no warm build output: {e}");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let made = backend.worktree_add_snapshot(
                 &cx.resolved.main_repo,
                 source,
                 target,
@@ -174,13 +194,23 @@ pub(crate) fn add_from_source(
                 &staging_dir(&cx.resolved.work_dir),
                 probe,
                 source_lock,
-            )?;
+            );
+            if let Err(e) = made {
+                if let (Some(dir), Ok((build, _))) = (&stash, &layout) {
+                    crate::git::build_dirs::drop_warm_stash(dir, build);
+                }
+                return Err(e);
+            }
             // The lane is not registered yet, so nothing else uses it.
-            match crate::config::repo::lane_layout(&cx.resolved.work_dir) {
+            match &layout {
                 Ok((build, _)) => {
-                    for note in crate::git::build_dirs::prepare_new_lane(target, &build, warm_from)
+                    for note in
+                        crate::git::build_dirs::prepare_new_lane(target, build, stash.as_deref())
                     {
                         println!("  {note}");
+                    }
+                    if let Some(dir) = &stash {
+                        crate::git::build_dirs::drop_warm_stash(dir, build);
                     }
                 }
                 Err(e) => eprintln!("warning: build subvolumes not made: {e}"),

@@ -136,7 +136,7 @@ fn a_warm_fork_rebuilds_nothing() {
         .unwrap();
     git(&main, &["config", "user.email", "t@example.com"]);
     git(&main, &["config", "user.name", "t"]);
-    std::fs::write(main.join(".gitignore"), "target/\n.scratch/\n").unwrap();
+    std::fs::write(main.join(".gitignore"), "target/\n.scratch/\n.env\n").unwrap();
     std::fs::write(
         main.join("Cargo.toml"),
         "[package]\nname = \"warmcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
@@ -177,6 +177,7 @@ fn a_warm_fork_rebuilds_nothing() {
     let (cold, compiled) = cargo_build(&src);
     assert_eq!(compiled.len(), 1, "{compiled:?}");
     eprintln!("source lane cold build: {cold:.2} s");
+    std::fs::write(src.join(".env"), "SECRET=local\n").unwrap();
 
     // The base moves on: master changes a source file the lane still has
     // at its old content.
@@ -205,6 +206,13 @@ fn a_warm_fork_rebuilds_nothing() {
         "pub fn g() -> u32 { 1 }\n"
     );
     assert_eq!(git(&hot, &["status", "--porcelain"]), "");
+    assert!(
+        !hot.join(".env").exists(),
+        "--warm copies build output only, not the source's other ignored files"
+    );
+    // The output is really in the fork's own target, not in a shared cache.
+    assert!(btrfs::is_subvolume(&hot.join("target")));
+    assert!(hot.join("target/debug/libwarmcrate.rlib").is_file());
     let (warm, compiled) = cargo_build(&hot);
     eprintln!("warm fork build: {warm:.2} s, compiled {compiled:?}");
     assert!(

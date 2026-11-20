@@ -261,19 +261,35 @@ impl ShellBackend {
         let mut dirty = self
             .run_stdout(base, &["status", "--porcelain", "--ignored"])
             .map_err(|e| e.to_string())?;
-        // Ignored files only (a Python cache, a beads database): grove owns
-        // the base, so it removes them. Falling back to a full checkout for
-        // them costs every new lane its snapshot and its warm build.
-        // Changed or untracked files may be someone's work: those still stop.
-        if !dirty.is_empty() && dirty.lines().all(|l| l.starts_with("!! ")) {
-            let names: Vec<&str> = dirty.lines().map(|l| &l[3..]).take(5).collect();
+        // Known disposable ignored files (a Python cache, a beads database
+        // that no process has open): grove owns the base, so it removes them,
+        // one named path at a time. Falling back to a full checkout for them
+        // costs every new lane its snapshot and its warm build. Anything else
+        // (unknown ignored files, changed or untracked files) still stops it.
+        if let Some(paths) = disposable_only(base, &dirty) {
             eprintln!(
-                "note: removing ignored files from the base checkout {}: {}",
+                "note: removing disposable ignored files from the base checkout {}: {}",
                 base.display(),
-                names.join(", ")
+                paths
+                    .iter()
+                    .take(5)
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
-            self.run(base, &["clean", "-fdqX"])
-                .map_err(|e| e.to_string())?;
+            for rel in &paths {
+                let p = base.join(rel);
+                let removed = if p.is_dir() && !p.is_symlink() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
+                if let Err(e) = removed
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("remove {}: {e}", p.display()));
+                }
+            }
             dirty = self
                 .run_stdout(base, &["status", "--porcelain", "--ignored"])
                 .map_err(|e| e.to_string())?;
@@ -292,6 +308,47 @@ impl ShellBackend {
             lock,
         }))
     }
+}
+
+/// Folder names that only ever hold caches a tool rebuilds.
+const CACHE_DIRS: [&str; 4] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
+
+/// When every entry of `status` (`git status --porcelain --ignored` output)
+/// is an ignored file grove may delete from the base, the relative paths;
+/// else `None`. Deletable: a cache folder or `.pyc` file, and files under
+/// `.beads/` that no process has open (a `br` run in the base leaves its
+/// database there; deleting it under a running `br` would split its data).
+fn disposable_only(base: &Path, status: &str) -> Option<Vec<PathBuf>> {
+    if status.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut beads = Vec::new();
+    for line in status.lines() {
+        let rel = PathBuf::from(line.strip_prefix("!! ")?.trim_end_matches('/'));
+        if rel.as_os_str().is_empty() || rel.is_absolute() {
+            return None;
+        }
+        let cache = rel
+            .components()
+            .any(|c| CACHE_DIRS.iter().any(|d| c.as_os_str() == *d))
+            || rel.extension().is_some_and(|e| e == "pyc");
+        if cache {
+            paths.push(rel);
+        } else if rel.starts_with(".beads") && rel.components().count() > 1 {
+            beads.push(base.join(&rel));
+            paths.push(rel);
+        } else {
+            return None;
+        }
+    }
+    if !beads.is_empty() {
+        match crate::git::build_dirs::processes_using(Path::new("/proc"), &beads) {
+            Ok(users) if users.is_empty() => {}
+            _ => return None,
+        }
+    }
+    Some(paths)
 }
 
 impl ShellBackend {
@@ -446,6 +503,36 @@ fn lock_base(base: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disposable_only_accepts_caches_and_closed_beads_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert_eq!(disposable_only(base, ""), None);
+        assert_eq!(
+            disposable_only(base, "!! a/__pycache__/\n!! b/x.pyc"),
+            Some(vec![
+                PathBuf::from("a/__pycache__"),
+                PathBuf::from("b/x.pyc")
+            ])
+        );
+        std::fs::create_dir_all(base.join(".beads")).unwrap();
+        std::fs::write(base.join(".beads/beads.db"), "x").unwrap();
+        assert_eq!(
+            disposable_only(base, "!! .beads/beads.db"),
+            Some(vec![PathBuf::from(".beads/beads.db")])
+        );
+        // An open database is left alone.
+        let _open = std::fs::File::open(base.join(".beads/beads.db")).unwrap();
+        assert_eq!(disposable_only(base, "!! .beads/beads.db"), None);
+        // Unknown ignored files, untracked or changed files: never.
+        assert_eq!(disposable_only(base, "!! local.env"), None);
+        assert_eq!(
+            disposable_only(base, "!! a/__pycache__/\n?? notes.txt"),
+            None
+        );
+        assert_eq!(disposable_only(base, "M a.txt"), None);
+    }
     use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -477,7 +564,7 @@ mod tests {
         git(&main, &["init", "-q", "-b", "main"]);
         git(&main, &["config", "user.email", "t@example.com"]);
         git(&main, &["config", "user.name", "t"]);
-        std::fs::write(main.join(".gitignore"), "*.db\n").unwrap();
+        std::fs::write(main.join(".gitignore"), "*.db\n__pycache__/\n").unwrap();
         std::fs::write(main.join("a.txt"), "one\n").unwrap();
         git(&main, &["add", "."]);
         git(&main, &["commit", "-q", "-m", "one"]);
@@ -536,13 +623,24 @@ mod tests {
         assert_eq!(git(&target, &["status", "--porcelain", "--ignored"]), "");
         assert!(!target.join("local.db").exists());
 
-        // An ignored file in the base is removed and the base is used.
-        std::fs::write(base.join("junk.db"), "x\n").unwrap();
+        // A Python cache in the base is removed and the base is used.
+        std::fs::create_dir_all(base.join("tools/__pycache__")).unwrap();
+        std::fs::write(base.join("tools/__pycache__/t.pyc"), "x").unwrap();
         let prepared = backend
             .prepare_base(&main, &work_dir, &scratch, "main")
-            .expect("an ignored file must not stop the base");
-        assert!(!base.join("junk.db").exists());
+            .expect("a Python cache must not stop the base");
+        assert!(!base.join("tools/__pycache__").exists());
         drop(prepared);
+
+        // Any other ignored file stops it, and is kept.
+        std::fs::write(base.join("junk.db"), "x\n").unwrap();
+        assert!(
+            backend
+                .prepare_base(&main, &work_dir, &scratch, "main")
+                .is_none()
+        );
+        assert!(base.join("junk.db").exists());
+        std::fs::remove_file(base.join("junk.db")).unwrap();
 
         // An untracked file makes it unusable until removed, and is kept.
         std::fs::write(base.join("notes.txt"), "x\n").unwrap();

@@ -9,31 +9,42 @@
 //! as one line in `fallback.log` next to that log (time, tag, how, reason),
 //! for a watcher.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
 
-static REASONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+thread_local! {
+    // Per thread: one grove command runs on one thread, and parallel tests
+    // in one process must not see each other's reasons.
+    static REASONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Forget reasons left by an earlier operation on this thread (one that
+/// failed before it reported). Call at the start of `new` and `fork`.
+pub fn reset() {
+    REASONS.with(|r| r.borrow_mut().clear());
+}
 
 /// Remember why the snapshot path was not taken.
 pub fn note(reason: impl Into<String>) {
-    if let Ok(mut r) = REASONS.lock() {
-        r.push(reason.into());
-    }
+    REASONS.with(|r| r.borrow_mut().push(reason.into()));
 }
 
 /// The reasons noted so far, joined; clears them.
 pub fn take() -> Option<String> {
-    let mut r = REASONS.lock().ok()?;
-    if r.is_empty() {
-        return None;
-    }
-    let joined = r.join("; ");
-    r.clear();
-    Some(joined)
+    REASONS.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.is_empty() {
+            return None;
+        }
+        let joined = r.join("; ");
+        r.clear();
+        Some(joined)
+    })
 }
 
-/// After a lane was made `how` ("snapshot", "reflink" or "checkout"):
-/// when snapshot lanes are on and this is not a snapshot, print a block that
-/// names the reason, and return the reason for the event log.
+/// After a lane was made `how` ("snapshot", "reflink" or "checkout") and
+/// registered: when snapshot lanes are on and this is not a snapshot, print
+/// a block that names the reason, write it to fallback.log, and return it
+/// for the event log.
 pub fn report(how: &str, tag: &str) -> Option<String> {
     let reason = take();
     if how == "snapshot" || !crate::git::snapshot::snapshot_enabled() {
@@ -42,7 +53,7 @@ pub fn report(how: &str, tag: &str) -> Option<String> {
     let reason = reason.unwrap_or_else(|| "no reason recorded".to_string());
     eprintln!();
     eprintln!("grove: WARNING: lane '{tag}' is a {how}, not a btrfs snapshot.");
-    eprintln!("grove: it costs new disk space for every file and starts with a cold build.");
+    eprintln!("grove: it has no build subvolumes, so hourly snaps and warm forks cannot use it.");
     eprintln!("grove: reason: {reason}");
     eprintln!("grove: fix the cause so the next lanes are snapshots again.");
     eprintln!();
